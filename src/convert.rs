@@ -363,7 +363,11 @@ mod tests {
 
     #[test]
     fn sampler_downscales_bgra_on_gpu() {
-        let gpu = crate::gpu::primary(Some(-3)).expect("gpu");
+        // GitHub-hosted Windows runners have no D3D11 video device, so this check only runs on a real GPU.
+        let Ok(gpu) = crate::gpu::primary(Some(-3)) else {
+            eprintln!("skipping GPU sampler test: no D3D11 video device");
+            return;
+        };
         let src = gpu::texture(&gpu.device, 2560, 1440, DXGI_FORMAT_B8G8R8A8_UNORM).expect("src");
         let mut sampler = Sampler::new(&gpu, 2560, 1440, 1280, 720).expect("sampler");
         sampler.kick(&src).expect("kick");
