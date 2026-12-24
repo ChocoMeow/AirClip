@@ -1,0 +1,10 @@
+# AirClip game list. To support another game, add a [[game]] block. No recompiling needed.
+#   id      short name used in clip file names
+#   name    display name
+#   exe     process names to watch for (case-insensitive); the largest visible window of that process is recorded
+#   enabled set to false to ignore the entry
+[[game]]
+id = "apex"
+name = "Apex Legends"
+exe = ["r5apex_dx12.exe", "r5apex.exe"]
+enabled = true

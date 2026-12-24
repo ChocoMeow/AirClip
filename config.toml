@@ -1,0 +1,27 @@
+# AirClip settings. Edit, then use the tray menu: Reload settings (applies from the next recording).
+# Anything missing or invalid falls back to the default shown here and is reported in the log.
+
+[video]
+height = 720          # output height; width follows the game's shape. 540 is lighter, 1080 is sharper
+fps = 60              # 30 or 60 recommended
+bitrate_kbps = 8000   # constant bitrate. 720p60: 6000-10000. 540p30: 3000-4000
+buffer_secs = 60      # how many seconds are kept in RAM (about 7.5 MB per 8 s at 8000 kbps)
+
+[audio]
+game = true           # the game's own sound (Discord and other apps are never recorded)
+mic = true            # default microphone
+game_gain = 1.0       # 0.0 to 4.0
+mic_gain = 1.0
+kbps = 192            # 96, 128, 160 or 192
+offset_ms = 0         # delay sound by this many ms (negative = earlier), for fixing a constant A/V offset
+
+[hotkeys]
+save = "F9"           # F1 to F12
+quit = ""             # empty = no quit hotkey; quit from the tray menu
+
+[behaviour]
+clips_dir = "clips"   # relative to this folder, or a full path such as "D:\\Clips"
+beep_on_save = true   # short beep when a clip is written (the reliable signal while a game is fullscreen)
+notify_on_save = true # tray balloon with the file name (Windows hides it while a game is fullscreen)
+below_normal_priority = true  # lets the game win any CPU contention
+gpu_priority = 0      # -7 to 7. 0 keeps the Windows default; negative makes recording yield to the game

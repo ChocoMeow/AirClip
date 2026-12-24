@@ -1,0 +1,325 @@
+//! Game audio (process loopback by PID) and microphone, aligned on the QPC clock, mixed, AAC encoded.
+//! One thread polls both sources every 20 ms; WASAPI buffers 200 ms, so polling is safe and wakes rarely.
+
+use crate::aac::Aac;
+use crate::encoder::Shared;
+use crate::gpu::Sendable;
+use crate::mixer::{self, Queue, BLOCK};
+use crate::stats::Stats;
+use crate::util::{log, qpc_now};
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+use windows::core::{implement, w, Error, IUnknown, Interface, Ref, Result, HRESULT};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE};
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
+};
+use windows::Win32::System::Variant::VT_BLOB;
+
+/// Output lags real time by this much so late packets still land in the right block (50 ms).
+const LAG: i64 = 2400;
+
+pub use crate::config::AudioCfg;
+
+pub struct AudioArgs {
+    pub cfg: AudioCfg,
+    /// Game process for process loopback. None records all system audio instead.
+    pub pid: Option<u32>,
+    pub shared: Arc<Shared>,
+    pub stats: Arc<Stats>,
+    pub shutdown: Arc<AtomicBool>,
+    pub label: String,
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Done(mpsc::Sender<()>);
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
+    fn ActivateCompleted(&self, _op: Ref<IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+fn process_client(pid: u32) -> Result<IAudioClient> {
+    let params = Box::into_raw(Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    }));
+    // SAFETY: the PROPVARIANT only borrows `params` (ManuallyDrop, never cleared). `params` is heap
+    // allocated and only freed after a completed activation; on timeout it is deliberately leaked
+    // (16 bytes) so Windows can never read freed memory.
+    unsafe {
+        let mut pv = ManuallyDrop::new(PROPVARIANT::default());
+        let inner = &mut *pv.Anonymous.Anonymous;
+        inner.vt = VT_BLOB;
+        inner.Anonymous.blob = BLOB {
+            cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+            pBlobData: params.cast(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let handler: IActivateAudioInterfaceCompletionHandler = Done(tx).into();
+        let op = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*pv),
+            &handler,
+        )?;
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| Error::new(E_FAIL, "process loopback activation timed out"))?;
+        drop(Box::from_raw(params));
+        let (mut hr, mut unknown) = (HRESULT(0), None::<IUnknown>);
+        op.GetActivateResult(&mut hr, &mut unknown)?;
+        hr.ok()?;
+        unknown.ok_or_else(Error::empty)?.cast()
+    }
+}
+
+fn endpoint_client(flow: EDataFlow) -> Result<IAudioClient> {
+    // SAFETY: standard endpoint activation.
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        devices
+            .GetDefaultAudioEndpoint(flow, eConsole)?
+            .Activate(CLSCTX_ALL, None)
+    }
+}
+
+struct Source {
+    name: &'static str,
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    event: HANDLE,
+    queue: Queue,
+    vol: f32,
+    dead: bool,
+}
+
+impl Source {
+    fn open(client: IAudioClient, loopback: bool, name: &'static str, vol: f32) -> Result<Self> {
+        let format = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM as u16,
+            nChannels: 2,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 48_000 * 4,
+            nBlockAlign: 4,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        // SAFETY: format outlives the call; the event is closed in Drop.
+        unsafe {
+            // The event flag is what the M0 probe verified for process loopback. We never wait on it:
+            // polling every 20 ms against a 200 ms buffer keeps the wake-up rate low.
+            let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            if loopback {
+                flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+            }
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
+            let event = CreateEventW(None, false, false, None)?;
+            client.SetEventHandle(event)?;
+            let capture: IAudioCaptureClient = client.GetService()?;
+            Ok(Self {
+                name,
+                client,
+                capture,
+                event,
+                queue: Queue::default(),
+                vol,
+                dead: false,
+            })
+        }
+    }
+
+    fn drain(&mut self, t0: i64, now: i64, stats: &Stats) {
+        // SAFETY: each GetBuffer is matched by ReleaseBuffer; data is copied before release.
+        unsafe {
+            while !self.dead {
+                match self.capture.GetNextPacketSize() {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => return self.kill(e),
+                }
+                let (mut data, mut frames, mut flags, mut qpc) =
+                    (std::ptr::null_mut(), 0u32, 0u32, 0u64);
+                if let Err(e) =
+                    self.capture
+                        .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))
+                {
+                    return self.kill(e);
+                }
+                let n = frames as usize;
+                let dur = n as i64 * 10_000_000 / 48_000;
+                // Some virtual devices report no timestamp: assume the packet just ended.
+                let ts = if qpc == 0 { now - dur } else { qpc as i64 };
+                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                let before = self.queue.len();
+                if silent {
+                    self.queue.push(mixer::idx_of(ts, t0), n, None);
+                } else {
+                    let mut pcm: Vec<[i16; 2]> = Vec::with_capacity(n);
+                    std::ptr::copy_nonoverlapping(data.cast::<[i16; 2]>(), pcm.as_mut_ptr(), n);
+                    pcm.set_len(n);
+                    self.queue.push(mixer::idx_of(ts, t0), n, Some(&pcm));
+                }
+                // Frames added beyond the packet size are silence inserted for a hole; fewer means stale data was trimmed.
+                let added = self.queue.len() - before;
+                if added > n {
+                    stats.a_gap_frames.fetch_add((added - n) as u64, Relaxed);
+                } else if added < n {
+                    stats
+                        .a_overlap_frames
+                        .fetch_add((n - added) as u64, Relaxed);
+                }
+                let _ = self.capture.ReleaseBuffer(frames);
+                stats.audio_lag_us.store((now - (ts + dur)) / 10, Relaxed);
+            }
+        }
+    }
+
+    fn kill(&mut self, e: Error) {
+        self.dead = true;
+        log(format!(
+            "audio source '{}' lost: 0x{:08X} {}",
+            self.name,
+            e.code().0,
+            e.message()
+        ));
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        // SAFETY: client was started by this thread; handle created in open().
+        unsafe {
+            let _ = self.client.Stop();
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
+
+fn open_game(pid: Option<u32>, vol: f32) -> Result<Source> {
+    if let Some(pid) = pid {
+        match process_client(pid).and_then(|c| Source::open(c, true, "game", vol)) {
+            Ok(s) => {
+                log(format!("audio: game sound via process loopback (pid {pid}), Discord and other apps are not recorded"));
+                return Ok(s);
+            }
+            Err(e) => log(format!(
+                "audio: process loopback unavailable (0x{:08X}); falling back to ALL system sound",
+                e.code().0
+            )),
+        }
+    }
+    let s = Source::open(endpoint_client(eRender)?, true, "system", vol)?;
+    log("audio: recording all system sound (includes Discord and other apps)");
+    Ok(s)
+}
+
+pub fn run(a: AudioArgs) -> Result<()> {
+    // SAFETY: joins the process MTA for this thread; MMCSS handle is reverted at the end.
+    let mmcss = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut task = 0;
+        AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task).ok()
+    };
+
+    let mut sources: Vec<Source> = Vec::new();
+    if a.cfg.game {
+        match open_game(a.pid, a.cfg.game_gain) {
+            Ok(s) => sources.push(s),
+            Err(e) => log(format!(
+                "[{}] no game audio: 0x{:08X} {}",
+                a.label,
+                e.code().0,
+                e.message()
+            )),
+        }
+    }
+    if a.cfg.mic {
+        match endpoint_client(eCapture).and_then(|c| Source::open(c, false, "mic", a.cfg.mic_gain))
+        {
+            Ok(s) => {
+                log("audio: microphone (default input device) added");
+                sources.push(s);
+            }
+            Err(e) => log(format!(
+                "[{}] no microphone: 0x{:08X} {}",
+                a.label,
+                e.code().0,
+                e.message()
+            )),
+        }
+    }
+    if sources.is_empty() {
+        log(format!(
+            "[{}] no audio source available, recording video only",
+            a.label
+        ));
+        return Ok(());
+    }
+
+    let mut aac = Aac::new(a.cfg.kbps)?;
+    if let Ok(mut t) = a.shared.audio_type.lock() {
+        *t = Some(Sendable(aac.out_type.clone()));
+    }
+
+    // The shared timeline starts now; every source is placed on it by its own QPC packet timestamps.
+    let t0 = qpc_now();
+    // SAFETY: clients are initialised above.
+    unsafe {
+        for s in &sources {
+            s.client.Start()?;
+        }
+    }
+    let offset = a.cfg.offset_ms * 10_000;
+    let (mut out_idx, mut mixed, mut pcm) = (0i64, vec![0i32; BLOCK * 2], vec![0i16; BLOCK * 2]);
+    while !a.shutdown.load(Relaxed) {
+        std::thread::sleep(Duration::from_millis(20));
+        let now = qpc_now();
+        for s in sources.iter_mut() {
+            s.drain(t0, now, &a.stats);
+        }
+        let ready_until = mixer::idx_of(now, t0) - LAG;
+        while out_idx + BLOCK as i64 <= ready_until {
+            mixed.fill(0);
+            for s in sources.iter_mut().filter(|s| !s.dead) {
+                s.queue.take(out_idx, BLOCK, s.vol, &mut mixed);
+            }
+            for (o, m) in pcm.iter_mut().zip(&mixed) {
+                *o = mixer::clamp16(*m);
+            }
+            let pts = mixer::ts_of(out_idx, t0) + offset;
+            aac.encode(&pcm, pts, |p| {
+                a.stats.a_packets.fetch_add(1, Relaxed);
+                a.stats.a_bytes.fetch_add(p.data.len() as u64, Relaxed);
+                if let Ok(mut r) = a.shared.audio.lock() {
+                    r.push(p);
+                }
+            })?;
+            out_idx += BLOCK as i64;
+        }
+    }
+    drop(sources);
+    if let Some(h) = mmcss {
+        // SAFETY: handle returned by AvSetMmThreadCharacteristicsW above.
+        unsafe {
+            let _ = AvRevertMmThreadCharacteristics(h);
+        }
+    }
+    Ok(())
+}

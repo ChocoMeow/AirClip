@@ -1,0 +1,25 @@
+# Cargo build output
+/target/
+debug
+
+# rustfmt backups
+**/*.rs.bk
+
+# MSVC debug symbols
+*.pdb
+
+# rustc internal compiler error dumps
+rustc-ice-*.txt
+
+# Local design notes, not part of the repository
+PLAN.md
+
+# Runtime files written next to the executable
+/clips/
+airclip-report.txt
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/

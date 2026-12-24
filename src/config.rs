@@ -1,0 +1,433 @@
+//! config.toml: user settings, plus the plain-data types the rest of the program shares.
+//! Pure Rust so the parsing rules are unit tested on any machine.
+
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_TEXT: &str = include_str!("../config.toml");
+
+#[derive(Clone)]
+pub struct AudioCfg {
+    pub game: bool,
+    pub mic: bool,
+    pub game_gain: f32,
+    pub mic_gain: f32,
+    pub kbps: u32,
+    /// Positive delays the audio relative to the video.
+    pub offset_ms: i64,
+}
+
+/// Everything a recording session needs.
+#[derive(Clone)]
+pub struct Config {
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub buffer_secs: u32,
+    pub gpu_prio: Option<i32>,
+    pub audio: AudioCfg,
+}
+
+#[derive(Clone)]
+pub struct Settings {
+    pub cfg: Config,
+    pub save_key: u32,
+    /// 0 = no quit hotkey.
+    pub quit_key: u32,
+    pub clips_dir: PathBuf,
+    pub beep: bool,
+    pub notify: bool,
+    pub below_normal: bool,
+}
+
+impl Settings {
+    pub fn defaults(base: &Path) -> Self {
+        Settings {
+            cfg: Config {
+                height: 720,
+                fps: 60,
+                bitrate_kbps: 8000,
+                buffer_secs: 60,
+                gpu_prio: None,
+                audio: AudioCfg {
+                    game: true,
+                    mic: true,
+                    game_gain: 1.0,
+                    mic_gain: 1.0,
+                    kbps: 192,
+                    offset_ms: 0,
+                },
+            },
+            save_key: 9,
+            quit_key: 0,
+            clips_dir: base.join("clips"),
+            beep: true,
+            notify: true,
+            below_normal: true,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Video {
+    height: Option<u32>,
+    fps: Option<u32>,
+    bitrate_kbps: Option<u32>,
+    buffer_secs: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Audio {
+    game: Option<bool>,
+    mic: Option<bool>,
+    game_gain: Option<f32>,
+    mic_gain: Option<f32>,
+    kbps: Option<u32>,
+    offset_ms: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Hotkeys {
+    save: Option<String>,
+    quit: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Behaviour {
+    clips_dir: Option<String>,
+    beep_on_save: Option<bool>,
+    notify_on_save: Option<bool>,
+    below_normal_priority: Option<bool>,
+    gpu_priority: Option<i32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct File {
+    video: Video,
+    audio: Audio,
+    hotkeys: Hotkeys,
+    behaviour: Behaviour,
+}
+
+/// "F9" -> 9, "" -> 0 (disabled), anything else -> None.
+pub fn parse_key(s: &str) -> Option<u32> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Some(0);
+    }
+    let n: u32 = s.strip_prefix(['F', 'f'])?.parse().ok()?;
+    (1..=12).contains(&n).then_some(n)
+}
+
+/// Apply `value` if it passes `ok`, otherwise keep the default and say so.
+fn take<T: Copy + std::fmt::Display>(
+    target: &mut T,
+    value: Option<T>,
+    name: &str,
+    ok: impl Fn(T) -> bool,
+    range: &str,
+    warn: &mut Vec<String>,
+) {
+    if let Some(v) = value {
+        if ok(v) {
+            *target = v;
+        } else {
+            warn.push(format!(
+                "config.toml: {name} = {v} is not valid ({range}); using {target}"
+            ));
+        }
+    }
+}
+
+/// Parse config text on top of the defaults. Never fails: problems become warnings.
+pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
+    let mut s = Settings::defaults(base);
+    let mut warn = Vec::new();
+    let f: File = match toml::from_str(text) {
+        Ok(f) => f,
+        Err(e) => {
+            warn.push(format!(
+                "config.toml could not be read ({}); using the defaults",
+                e.message()
+            ));
+            return (s, warn);
+        }
+    };
+    let c = &mut s.cfg;
+    take(
+        &mut c.height,
+        f.video.height,
+        "height",
+        |v| (240..=2160).contains(&v),
+        "240-2160",
+        &mut warn,
+    );
+    take(
+        &mut c.fps,
+        f.video.fps,
+        "fps",
+        |v| (10..=120).contains(&v),
+        "10-120",
+        &mut warn,
+    );
+    take(
+        &mut c.bitrate_kbps,
+        f.video.bitrate_kbps,
+        "bitrate_kbps",
+        |v| (500..=100_000).contains(&v),
+        "500-100000",
+        &mut warn,
+    );
+    take(
+        &mut c.buffer_secs,
+        f.video.buffer_secs,
+        "buffer_secs",
+        |v| (5..=300).contains(&v),
+        "5-300",
+        &mut warn,
+    );
+    take(
+        &mut c.audio.game,
+        f.audio.game,
+        "game",
+        |_| true,
+        "",
+        &mut warn,
+    );
+    take(
+        &mut c.audio.mic,
+        f.audio.mic,
+        "mic",
+        |_| true,
+        "",
+        &mut warn,
+    );
+    take(
+        &mut c.audio.game_gain,
+        f.audio.game_gain,
+        "game_gain",
+        |v| (0.0..=4.0).contains(&v),
+        "0.0-4.0",
+        &mut warn,
+    );
+    take(
+        &mut c.audio.mic_gain,
+        f.audio.mic_gain,
+        "mic_gain",
+        |v| (0.0..=4.0).contains(&v),
+        "0.0-4.0",
+        &mut warn,
+    );
+    take(
+        &mut c.audio.kbps,
+        f.audio.kbps,
+        "kbps",
+        |v| [96, 128, 160, 192].contains(&v),
+        "96, 128, 160 or 192",
+        &mut warn,
+    );
+    take(
+        &mut c.audio.offset_ms,
+        f.audio.offset_ms,
+        "offset_ms",
+        |v| (-300..=300).contains(&v),
+        "-300 to 300",
+        &mut warn,
+    );
+    if let Some(g) = f.behaviour.gpu_priority {
+        if (-7..=7).contains(&g) {
+            c.gpu_prio = (g != 0).then_some(g);
+        } else {
+            warn.push(format!(
+                "config.toml: gpu_priority = {g} is not valid (-7 to 7); using the Windows default"
+            ));
+        }
+    }
+    for (name, text, target, allow_empty) in [
+        ("save", f.hotkeys.save, &mut s.save_key, false),
+        ("quit", f.hotkeys.quit, &mut s.quit_key, true),
+    ] {
+        if let Some(t) = text {
+            match parse_key(&t) {
+                Some(0) if !allow_empty => {
+                    warn.push("config.toml: the save hotkey cannot be empty; using F9".to_string())
+                }
+                Some(n) => *target = n,
+                None => warn.push(format!(
+                    "config.toml: hotkey {name} = \"{t}\" is not F1 to F12; keeping the default"
+                )),
+            }
+        }
+    }
+    if s.save_key == s.quit_key {
+        warn.push(
+            "config.toml: save and quit hotkeys are the same; quit hotkey disabled".to_string(),
+        );
+        s.quit_key = 0;
+    }
+    take(
+        &mut s.beep,
+        f.behaviour.beep_on_save,
+        "beep_on_save",
+        |_| true,
+        "",
+        &mut warn,
+    );
+    take(
+        &mut s.notify,
+        f.behaviour.notify_on_save,
+        "notify_on_save",
+        |_| true,
+        "",
+        &mut warn,
+    );
+    take(
+        &mut s.below_normal,
+        f.behaviour.below_normal_priority,
+        "below_normal_priority",
+        |_| true,
+        "",
+        &mut warn,
+    );
+    if let Some(d) = f.behaviour.clips_dir.filter(|d| !d.trim().is_empty()) {
+        let p = PathBuf::from(d.trim());
+        s.clips_dir = if p.is_absolute() { p } else { base.join(p) };
+    }
+    (s, warn)
+}
+
+/// First problem found in a finished Settings (used for command-line overrides), if any.
+pub fn check(s: &Settings) -> Option<String> {
+    let c = &s.cfg;
+    let bad = |name: &str, range: &str| Some(format!("{name} must be {range}"));
+    if !(240..=2160).contains(&c.height) {
+        return bad("height", "240-2160");
+    }
+    if !(10..=120).contains(&c.fps) {
+        return bad("fps", "10-120");
+    }
+    if !(500..=100_000).contains(&c.bitrate_kbps) {
+        return bad("bitrate", "500-100000 kbps");
+    }
+    if !(5..=300).contains(&c.buffer_secs) {
+        return bad("buffer", "5-300 seconds");
+    }
+    if ![96, 128, 160, 192].contains(&c.audio.kbps) {
+        return bad("audio kbps", "96, 128, 160 or 192");
+    }
+    if !(0.0..=4.0).contains(&c.audio.game_gain) || !(0.0..=4.0).contains(&c.audio.mic_gain) {
+        return bad("gain", "0.0-4.0");
+    }
+    if !(-300..=300).contains(&c.audio.offset_ms) {
+        return bad("audio offset", "-300 to 300 ms");
+    }
+    if c.gpu_prio.is_some_and(|g| !(-7..=7).contains(&g)) {
+        return bad("gpu priority", "-7 to 7");
+    }
+    if !(1..=12).contains(&s.save_key)
+        || s.quit_key > 12
+        || (s.quit_key != 0 && s.quit_key == s.save_key)
+    {
+        return bad("hotkeys", "F1-F12 and different from each other");
+    }
+    None
+}
+
+/// Read config.toml next to the exe, writing the commented default first if it does not exist.
+pub fn load(path: &Path, base: &Path) -> (Settings, Vec<String>) {
+    if !path.exists() {
+        let _ = std::fs::write(path, DEFAULT_TEXT);
+    }
+    match std::fs::read_to_string(path) {
+        Ok(t) => parse(&t, base),
+        Err(e) => {
+            let (s, mut w) = parse("", base);
+            w.push(format!(
+                "config.toml could not be read ({e}); using the defaults"
+            ));
+            (s, w)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_default_file_is_valid_and_matches_the_defaults() {
+        let base = Path::new("C:\\app");
+        let (s, warn) = parse(DEFAULT_TEXT, base);
+        assert!(warn.is_empty(), "{warn:?}");
+        let d = Settings::defaults(base);
+        assert_eq!(
+            (
+                s.cfg.height,
+                s.cfg.fps,
+                s.cfg.bitrate_kbps,
+                s.cfg.buffer_secs
+            ),
+            (
+                d.cfg.height,
+                d.cfg.fps,
+                d.cfg.bitrate_kbps,
+                d.cfg.buffer_secs
+            )
+        );
+        assert_eq!(
+            (s.save_key, s.quit_key, s.cfg.audio.kbps, s.cfg.gpu_prio),
+            (9, 0, 192, None)
+        );
+        assert_eq!(s.clips_dir, base.join("clips"));
+    }
+
+    #[test]
+    fn bad_values_fall_back_with_a_warning() {
+        let (s, w) = parse(
+            "[video]\nheight = 9000\nfps = 60\n[audio]\nkbps = 100\n[hotkeys]\nsave = \"G9\"\n",
+            Path::new("x"),
+        );
+        assert_eq!(s.cfg.height, 720);
+        assert_eq!(s.cfg.audio.kbps, 192);
+        assert_eq!(s.save_key, 9);
+        assert_eq!(w.len(), 3, "{w:?}");
+    }
+
+    #[test]
+    fn check_accepts_defaults_and_rejects_nonsense() {
+        let mut s = Settings::defaults(Path::new("x"));
+        assert!(check(&s).is_none());
+        s.cfg.fps = 500;
+        assert!(check(&s).is_some());
+        s.cfg.fps = 60;
+        s.quit_key = s.save_key;
+        assert!(check(&s).is_some());
+    }
+
+    #[test]
+    fn broken_toml_gives_defaults_not_a_crash() {
+        let (s, w) = parse("[video\nheight=", Path::new("x"));
+        assert_eq!(s.cfg.fps, 60);
+        assert_eq!(w.len(), 1);
+    }
+
+    #[test]
+    fn keys_clips_dir_and_priority() {
+        assert_eq!(parse_key("f12"), Some(12));
+        assert_eq!(parse_key(""), Some(0));
+        assert_eq!(parse_key("F13"), None);
+        let (s, w) = parse("[hotkeys]\nsave = \"F8\"\nquit = \"F8\"\n[behaviour]\nclips_dir = \"D:\\\\Clips\"\ngpu_priority = -3\n", Path::new("C:\\app"));
+        assert_eq!((s.save_key, s.quit_key, s.cfg.gpu_prio), (8, 0, Some(-3)));
+        assert_eq!(w.len(), 1);
+        // Drive-letter paths are only absolute on Windows, which is where this setting is used.
+        #[cfg(windows)]
+        assert_eq!(s.clips_dir, PathBuf::from("D:\\Clips"));
+        let (s2, _) = parse("[behaviour]\nclips_dir = \"sub\"\n", Path::new("/app"));
+        assert_eq!(s2.clips_dir, Path::new("/app").join("sub"));
+    }
+}
