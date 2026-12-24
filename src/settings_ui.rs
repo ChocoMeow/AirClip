@@ -156,7 +156,7 @@ fn cjk_font_ok() -> bool {
 }
 
 fn app_icon() -> Option<Bitmap> {
-    Bitmap::from_png(include_bytes!("../assets/icon.png")).ok()
+    Bitmap::from_png(include_bytes!("../assets/icon-window.png")).ok()
 }
 
 fn shared_options() -> Options {

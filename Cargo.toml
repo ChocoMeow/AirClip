@@ -37,3 +37,27 @@ lto = true
 strip = true
 panic = "abort"
 codegen-units = 1
+
+# Settings UI crates are off the capture path; keep them small.
+[profile.release.package.cpui]
+opt-level = "s"
+[profile.release.package.cpui-render]
+opt-level = "s"
+[profile.release.package.cpui-icons]
+opt-level = "s"
+[profile.release.package.winit]
+opt-level = "s"
+[profile.release.package.accesskit]
+opt-level = "s"
+[profile.release.package.accesskit_windows]
+opt-level = "s"
+[profile.release.package.accesskit_winit]
+opt-level = "s"
+[profile.release.package.icu_segmenter]
+opt-level = "s"
+[profile.release.package.icu_segmenter_data]
+opt-level = "s"
+[profile.release.package.harfrust]
+opt-level = "s"
+[profile.release.package.skrifa]
+opt-level = "s"
