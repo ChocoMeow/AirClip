@@ -1,4 +1,4 @@
-# AirClip settings. Edit, then use the tray menu: Reload settings (applies from the next recording).
+# AirClip settings. Open Settings from the tray menu, or edit this file and choose Reload settings.
 # Anything missing or invalid falls back to the default shown here and is reported in the log.
 
 [video]

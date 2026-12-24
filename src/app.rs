@@ -1,11 +1,12 @@
 //! Application logic that does not depend on the window: when to record, hotkeys, pause, reload.
-//! The tray window (tray.rs) calls into this on the single UI thread.
+//! The tray window (tray.rs) calls into this on the tray thread.
 
 use crate::capture::End;
 use crate::config::{self, Settings};
 use crate::detect;
 use crate::games::{self, Game};
 use crate::session::{FullMatch, Notify, Session, Target};
+use crate::settings_ui::{self, Draft};
 use crate::tray;
 use crate::util::{exe_dir, flush_log, foreground_title, log};
 use std::collections::VecDeque;
@@ -16,6 +17,9 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Diagnostics::Debug::Beep;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
 };
@@ -46,7 +50,9 @@ pub struct RunOpts {
     pub games_path: PathBuf,
     pub config_path: PathBuf,
     /// Re-applied after every config reload so command-line flags keep winning.
-    pub overrides: Box<dyn Fn(&mut Settings)>,
+    pub overrides: Box<dyn Fn(&mut Settings) + Send>,
+    /// True when any command-line flag overrides config.toml or games.toml.
+    pub cli_overrides: bool,
 }
 
 const TIMER_ID: usize = 1;
@@ -63,6 +69,18 @@ pub fn take_saved() -> Option<(bool, String)> {
 /// Virtual-key code of F1..F12.
 fn vk(n: u32) -> u32 {
     0x6F + n
+}
+
+fn apply_priority(below_normal: bool) {
+    // SAFETY: changing this process's own priority class.
+    unsafe {
+        let class = if below_normal {
+            BELOW_NORMAL_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        let _ = SetPriorityClass(GetCurrentProcess(), class);
+    }
 }
 
 pub struct App {
@@ -133,6 +151,7 @@ impl App {
     }
 
     pub fn start(&mut self) -> Flow {
+        apply_priority(self.settings.below_normal);
         self.register_hotkeys();
         self.set_timer(1000);
         let names: Vec<_> = self
@@ -339,7 +358,7 @@ impl App {
             tray::balloon(
                 self.hwnd(),
                 "AirClip",
-                &format!("Settings not reloaded: {problem}"),
+                &format!("設定未重新載入：{problem}"),
             );
             return;
         }
@@ -347,20 +366,40 @@ impl App {
             log(w);
         }
         self.settings = s;
+        apply_priority(self.settings.below_normal);
         self.register_hotkeys();
         self.games = self.load_games();
         self.fails = 0;
         log("settings reloaded. Video and audio changes apply when the next recording starts.");
         let msg = if warns.is_empty() {
-            "Settings reloaded".to_string()
+            "設定已重新載入".to_string()
         } else {
-            format!(
-                "Settings reloaded with {} warning(s), see the log",
-                warns.len()
-            )
+            format!("設定已重新載入，但有 {} 則警告，請查看紀錄", warns.len())
         };
         tray::balloon(self.hwnd(), "AirClip", &msg);
         self.refresh_state();
+    }
+
+    /// Settings shown in the panel come from disk so command-line overrides are not written back.
+    pub fn settings_draft(&self) -> Draft {
+        let base = exe_dir();
+        let (settings, warns) = config::load(&self.opts.config_path, &base);
+        for w in warns {
+            log(w);
+        }
+        Draft {
+            settings,
+            games: self.load_games(),
+            games_locked: self.opts.exe.is_some(),
+            cli_overrides: self.opts.cli_overrides,
+            base,
+            config_path: self.opts.config_path.clone(),
+            games_path: self.opts.games_path.clone(),
+        }
+    }
+
+    pub fn open_settings(&self) {
+        settings_ui::open(self.hwnd, self.settings_draft());
     }
 
     pub fn save_log(&self) {
@@ -397,18 +436,18 @@ impl App {
         let name = self.session.as_ref().map(|s| s.name.as_str()).unwrap_or("");
         match self.state {
             State::Waiting => format!(
-                "Waiting for {}",
+                "等待 {}",
                 if waiting.is_empty() {
-                    "a game"
+                    "遊戲"
                 } else {
-                    waiting.first().copied().unwrap_or("a game")
+                    waiting.first().copied().unwrap_or("遊戲")
                 }
             ),
-            State::Recording => format!("Recording {name}"),
-            State::WaitingMatch => format!("Waiting for {name} match"),
-            State::RecordingMatch => format!("Recording {name} match"),
-            State::NoFrames => format!("{name}: no frames (minimised?)"),
-            State::Paused => "Paused".to_string(),
+            State::Recording => format!("正在錄製 {name}"),
+            State::WaitingMatch => format!("等待 {name} 對局"),
+            State::RecordingMatch => format!("正在錄製 {name} 對局"),
+            State::NoFrames => format!("{name}：沒有畫面（最小化？）"),
+            State::Paused => "已暫停".to_string(),
         }
     }
 
@@ -584,7 +623,11 @@ impl App {
         if self.fails >= 3 {
             self.paused = true;
             log("recording failed 3 times in a row; paused. Check the log, then Resume from the tray menu.");
-            tray::balloon(self.hwnd(), "AirClip", "Recording keeps failing and was paused. Use 'Save diagnostic log' and then Resume.");
+            tray::balloon(
+                self.hwnd(),
+                "AirClip",
+                "錄影連續失敗，已暫停。請先儲存診斷紀錄，再從系統匣選單繼續錄影。",
+            );
         }
     }
 }

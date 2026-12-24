@@ -24,7 +24,7 @@ AirClip 是一個 Windows 系統匣程式。它會等待 `games.toml` 裡列出�
 
 若 GitHub Releases 已提供建置結果，下載 `AirClip.exe`，放到可寫入的資料夾後執行即可。
 
-第一次執行時，若旁邊沒有設定檔，程式會寫入預設的 `config.toml` 與 `games.toml`。錄好的影片會放到 `clips` 資料夾。Tray 選單的 Save diagnostic log 會寫出 `airclip-report.txt`。
+第一次執行時，若旁邊沒有設定檔，程式會寫入預設的 `config.toml` 與 `games.toml`。錄好的影片會放到 `clips` 資料夾。系統匣選單的「儲存診斷紀錄」會寫出 `airclip-report.txt`。
 
 資料夾必須可寫。若程式放在 `Program Files` 這類位置，寫入設定或影片時會失敗。
 
@@ -33,16 +33,16 @@ AirClip 是一個 Windows 系統匣程式。它會等待 `games.toml` 裡列出�
 1. 啟動 `AirClip.exe`，確認系統匣出現圖示。
 2. 開啟 `games.toml` 中已啟用的遊戲。
 3. 遊戲開始被錄製後，按 `F9` 儲存最近緩衝的片段。
-4. 需要改畫質、熱鍵或音訊時，編輯 `config.toml`，再從 Tray 選單選擇 Reload settings。
-5. 若要錄 Apex 整場對局，把 `config.toml` 的 `[apex] full_match` 設為 `true`，再 Reload settings。下一場從角色選擇開始寫檔，小隊淘汰或本場冠軍畫面出現後存檔。
+4. 需要改畫質、熱鍵、音訊或遊戲清單時，在系統匣按左鍵或選「設定...」，於設定視窗調整後按「儲存」。進階使用者仍可手改 `config.toml` / `games.toml`，再選「重新載入設定」。
+5. 若要錄 Apex 整場對局，在設定視窗開啟「對局開始後把整場寫入 clips」，或把 `config.toml` 的 `[apex] full_match` 設為 `true`。下一場從角色選擇開始寫檔，小隊淘汰或本場冠軍畫面出現後存檔。
 
-Tray 選單提供：目前狀態、立即存檔、暫停／繼續、開啟 clips 資料夾、重新載入設定、儲存診斷紀錄、離開。
+系統匣選單提供：目前狀態、立即儲存片段、暫停／繼續錄影、開啟 clips 資料夾、設定、重新載入設定、儲存診斷紀錄、離開。左鍵單擊圖示開啟設定，雙擊開啟 clips 資料夾。
 
 同一資料夾同時只能執行一個實例。
 
 ### 設定檔
 
-`config.toml` 可調整解析度、FPS、位元率、緩衝秒數、音訊、熱鍵與行為。缺漏或無效的值會退回預設，並寫入紀錄。
+一般調整請用設定視窗。`config.toml` 仍可手改解析度、FPS、位元率、緩衝秒數、音訊、熱鍵與行為。缺漏或無效的值會退回預設，並寫入紀錄。
 
 `[apex]` 只影響 `games.toml` 裡 `id = "apex"` 的遊戲：
 
@@ -58,13 +58,13 @@ Tray 選單提供：目前狀態、立即存檔、暫停／繼續、開啟 clips
 - `exe`：要監看的行程名稱清單
 - `enabled`：設為 `false` 可忽略該項目
 
-目前預設監看 Apex Legends 的 `r5apex_dx12.exe` 與 `r5apex.exe`。要支援其他遊戲，只需新增區塊，不必重新編譯。
+目前預設監看 Apex Legends 的 `r5apex_dx12.exe` 與 `r5apex.exe`。要支援其他遊戲，可在設定視窗新增，或手改 `games.toml`，不必重新編譯。偵測時依清單順序取第一個正在執行的遊戲。
 
 ### 音訊說明
 
 遊戲聲優先使用 process loopback，只收該遊戲行程樹的聲音。若系統不支援或啟動失敗，會改錄整個系統輸出，此時 Discord 等其他程式的聲音也會被錄進去。實際走哪一條路徑會寫在紀錄裡。
 
-麥克風使用預設輸入裝置，可在 `config.toml` 關閉。
+麥克風使用預設輸入裝置，可在設定視窗或 `config.toml` 關閉。
 
 ## 從原始碼建置
 

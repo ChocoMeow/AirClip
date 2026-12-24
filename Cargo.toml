@@ -17,6 +17,7 @@ winresource = "0.1"
 windows-core = "=0.62.2"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+cpui = "0.4.3"
 
 [dependencies.windows]
 version = "=0.62.2"

@@ -1,5 +1,5 @@
-//! The only UI: a tray icon (state colour + tooltip), a right-click menu and balloon notifications.
-//! A hidden top-level window receives the tray, hotkey and timer messages on the main thread.
+//! Tray UI: a tray icon (state colour + tooltip), a right-click menu and balloon notifications.
+//! A hidden top-level window receives the tray, hotkey and timer messages on the tray thread.
 
 use crate::app::{self, App, Flow, State};
 use crate::util::log;
@@ -8,18 +8,22 @@ use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_SAVED: u32 = WM_APP + 2;
+pub const WM_SETTINGS: u32 = WM_APP + 3;
 const ID_SAVE: usize = 1001;
 const ID_PAUSE: usize = 1002;
 const ID_OPEN: usize = 1003;
 const ID_RELOAD: usize = 1004;
 const ID_LOG: usize = 1005;
 const ID_QUIT: usize = 1006;
+const ID_SETTINGS: usize = 1007;
 const ICON_UID: u32 = 1;
+const CLICK_TIMER: usize = 2;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -148,40 +152,27 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|c| c.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(f)))
 }
 
-fn finish(hwnd: HWND, flow: Option<Flow>) {
+fn finish(flow: Option<Flow>) {
     if matches!(flow, Some(Flow::Quit)) {
         // SAFETY: ends this thread's message loop.
         unsafe { PostQuitMessage(0) };
     }
-    let _ = hwnd;
 }
 
-fn run_command(hwnd: HWND, id: usize) {
-    let flow = match id {
-        ID_SAVE => with_app(|a| {
-            a.save();
-            Flow::Continue
-        }),
-        ID_PAUSE => with_app(|a| {
-            a.toggle_pause();
-            Flow::Continue
-        }),
-        ID_OPEN => with_app(|a| {
-            a.open_clips();
-            Flow::Continue
-        }),
-        ID_RELOAD => with_app(|a| {
-            a.reload();
-            Flow::Continue
-        }),
-        ID_LOG => with_app(|a| {
-            a.save_log();
-            Flow::Continue
-        }),
-        ID_QUIT => Some(Flow::Quit),
-        _ => None,
-    };
-    finish(hwnd, flow);
+fn run_command(id: usize) {
+    if id == ID_QUIT {
+        finish(Some(Flow::Quit));
+        return;
+    }
+    with_app(|a| match id {
+        ID_SAVE => a.save(),
+        ID_PAUSE => a.toggle_pause(),
+        ID_OPEN => a.open_clips(),
+        ID_SETTINGS => a.open_settings(),
+        ID_RELOAD => a.reload(),
+        ID_LOG => a.save_log(),
+        _ => {}
+    });
 }
 
 fn show_menu(hwnd: HWND) {
@@ -207,27 +198,24 @@ fn show_menu(hwnd: HWND) {
                 MF_STRING | MF_GRAYED
             },
             ID_SAVE,
-            &format!("Save clip now  (F{key})"),
+            &format!("立即儲存片段  (F{key})"),
         );
         add(
             MF_STRING,
             ID_PAUSE,
             if paused {
-                "Resume recording"
+                "繼續錄影"
             } else {
-                "Pause recording"
+                "暫停錄影"
             },
         );
-        add(MF_STRING, ID_OPEN, "Open clips folder");
+        add(MF_STRING, ID_OPEN, "開啟 clips 資料夾");
         add(MF_SEPARATOR, 0, "");
-        add(
-            MF_STRING,
-            ID_RELOAD,
-            "Reload settings (config.toml, games.toml)",
-        );
-        add(MF_STRING, ID_LOG, "Save diagnostic log");
+        add(MF_STRING, ID_SETTINGS, "設定...");
+        add(MF_STRING, ID_RELOAD, "重新載入設定");
+        add(MF_STRING, ID_LOG, "儲存診斷紀錄");
         add(MF_SEPARATOR, 0, "");
-        add(MF_STRING, ID_QUIT, "Quit");
+        add(MF_STRING, ID_QUIT, "離開");
 
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
@@ -244,7 +232,7 @@ fn show_menu(hwnd: HWND) {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         if cmd.0 > 0 {
-            run_command(hwnd, cmd.0 as usize);
+            run_command(cmd.0 as usize);
         }
     }
 }
@@ -257,19 +245,26 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_TIMER => {
-            let f = with_app(|a| a.on_timer());
-            finish(hwnd, f);
+            if wparam.0 == CLICK_TIMER {
+                let _ = KillTimer(Some(hwnd), CLICK_TIMER);
+                with_app(|a| a.open_settings());
+            } else {
+                finish(with_app(|a| a.on_timer()));
+            }
             LRESULT(0)
         }
         WM_HOTKEY => {
-            let f = with_app(|a| a.hotkey(wparam.0 as i32, "RegisterHotKey"));
-            finish(hwnd, f);
+            finish(with_app(|a| a.hotkey(wparam.0 as i32, "RegisterHotKey")));
             LRESULT(0)
         }
         WM_TRAY => {
             match (lparam.0 & 0xFFFF) as u32 {
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+                WM_LBUTTONUP => {
+                    let _ = SetTimer(Some(hwnd), CLICK_TIMER, GetDoubleClickTime(), None);
+                }
                 WM_LBUTTONDBLCLK => {
+                    let _ = KillTimer(Some(hwnd), CLICK_TIMER);
                     with_app(|a| a.open_clips());
                 }
                 _ => {}
@@ -282,11 +277,19 @@ unsafe extern "system" fn wnd_proc(
                 if show {
                     balloon(
                         hwnd,
-                        if ok { "Clip saved" } else { "Clip NOT saved" },
+                        if ok {
+                            "片段已儲存"
+                        } else {
+                            "片段未儲存"
+                        },
                         &text,
                     );
                 }
             }
+            LRESULT(0)
+        }
+        WM_SETTINGS => {
+            with_app(|a| a.reload());
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -336,11 +339,10 @@ pub fn run(make_app: impl FnOnce(isize) -> App) -> Result<()> {
             None,
         )?;
 
-        add_icon(hwnd, State::Waiting, "starting");
+        add_icon(hwnd, State::Waiting, "啟動中");
         let app = make_app(hwnd.0 as isize);
         APP.with(|c| *c.borrow_mut() = Some(app));
-        let first = with_app(|a| a.start());
-        finish(hwnd, first);
+        finish(with_app(|a| a.start()));
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {

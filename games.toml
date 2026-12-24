@@ -1,4 +1,4 @@
-# AirClip game list. To support another game, add a [[game]] block. No recompiling needed.
+# AirClip game list. Open Settings from the tray menu, or add a [[game]] block. No recompiling needed.
 #   id      short name used in clip file names
 #   name    display name
 #   exe     process names to watch for (case-insensitive); the largest visible window of that process is recorded
