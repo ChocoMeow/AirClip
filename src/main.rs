@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod aac;
+mod apex;
 mod app;
 mod audio;
 mod capture;
@@ -17,6 +18,7 @@ mod mixer;
 mod mp4;
 mod ring;
 mod session;
+mod settings_ui;
 mod stats;
 mod tray;
 mod util;
@@ -37,7 +39,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
 
-const USAGE: &str = "AirClip runs from the system tray. Settings: config.toml and games.toml next to the exe.\n\n\
+const USAGE: &str = "AirClip runs from the system tray. Open Settings from the tray icon, or edit config.toml and games.toml next to the exe.\n\n\
 Testing options:\n  --console             show the log in a console\n  --exe name.exe        record this program instead of games.toml\n  \
 --monitor             record the whole primary monitor\n  --secs N              quit after N seconds\n  --auto-save N         save once, N seconds into a recording, then quit\n  \
 --height/--fps/--bitrate/--buffer N, --game-gain/--mic-gain X, --audio-kbps N, --audio-offset-ms N,\n  --save-key N (F number), --quit-key N, --gpu-prio N, --no-mic, --no-game-audio,\n  \
@@ -126,6 +128,26 @@ impl Cli {
             s.clips_dir = o.clone();
         }
         s.below_normal &= !self.normal_priority;
+    }
+
+    fn overrides_settings(&self) -> bool {
+        self.height.is_some()
+            || self.fps.is_some()
+            || self.bitrate.is_some()
+            || self.buffer.is_some()
+            || self.gpu_prio.is_some()
+            || self.game_gain.is_some()
+            || self.mic_gain.is_some()
+            || self.audio_kbps.is_some()
+            || self.audio_offset.is_some()
+            || self.save_key.is_some()
+            || self.quit_key.is_some()
+            || self.out.is_some()
+            || self.games.is_some()
+            || self.exe.is_some()
+            || self.no_mic
+            || self.no_game
+            || self.normal_priority
     }
 }
 
@@ -224,8 +246,37 @@ fn run(cli: Cli) -> Result<()> {
         games_path: cli.games.clone().unwrap_or_else(|| base.join("games.toml")),
         config_path,
         overrides: Box::new(move |s| overrides.apply(s)),
+        cli_overrides: cli.overrides_settings(),
     };
-    let result = tray::run(move |hwnd| App::new(hwnd, settings, opts));
+    let tray = match std::thread::Builder::new()
+        .name("tray".into())
+        .spawn(move || {
+            // SAFETY: the tray thread owns the hidden window and its message loop.
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            }
+            let result = tray::run(move |hwnd| App::new(hwnd, settings, opts));
+            settings_ui::quit();
+            result
+        }) {
+        Ok(handle) => handle,
+        Err(e) => {
+            log(format!("could not start the tray thread: {e}"));
+            message("AirClip could not start the tray.");
+            unsafe {
+                let _ = MFShutdown();
+            }
+            return Ok(());
+        }
+    };
+    settings_ui::run_host();
+    let result = match tray.join() {
+        Ok(result) => result,
+        Err(_) => {
+            log("tray thread panicked");
+            Ok(())
+        }
+    };
     // SAFETY: balanced with MFStartup above.
     unsafe {
         let _ = MFShutdown();

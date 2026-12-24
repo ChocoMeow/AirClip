@@ -1,17 +1,18 @@
 //! One recording session = one game window: capture thread + encoder thread + ring buffer.
 //! Created when a game appears, stopped (and everything released) when it goes away.
 
+use crate::apex::{Action, Detector, SampleFrame};
 use crate::audio::{self, AudioArgs};
 use crate::capture::{self, End};
-use crate::encoder::{self, Params, Shared, Wake};
+use crate::encoder::{self, MatchPkt, Params, Shared, Wake};
 use crate::gpu::{self, Sendable, Slots};
-use crate::mp4;
+use crate::mp4::{self, Stream};
 use crate::ring::Ring;
 use crate::stats::Stats;
-use crate::util::{clip_path, cpu_time, log, memory_mb};
-use std::path::Path;
+use crate::util::{clip_path, clip_path_named, cpu_time, free_bytes, log, memory_mb};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{channel, sync_channel};
+use std::sync::mpsc::{channel, sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,6 +35,16 @@ pub enum Target {
     PrimaryMonitor,
 }
 
+/// Apex full-match recording, enabled only for game id `apex`.
+pub struct FullMatch {
+    pub clips_dir: PathBuf,
+    pub max_minutes: u32,
+    pub notify: Notify,
+}
+
+const MATCH_FREE_START: u64 = 512 * 1024 * 1024;
+const MATCH_FREE_LOW: u64 = 200 * 1024 * 1024;
+
 pub struct Session {
     pub id: String,
     pub name: String,
@@ -48,6 +59,9 @@ pub struct Session {
     enc: Option<JoinHandle<()>>,
     printer: Option<JoinHandle<()>>,
     audio_thread: Option<JoinHandle<()>>,
+    watcher: Option<JoinHandle<()>>,
+    full_match: bool,
+    match_live: Arc<AtomicBool>,
     cpu_start: u64,
 }
 
@@ -96,6 +110,7 @@ impl Session {
         id: &str,
         label: &str,
         audio_pid: Option<u32>,
+        full: Option<FullMatch>,
     ) -> Result<Session> {
         let gpu = Arc::new(gpu::primary(cfg.gpu_prio)?);
 
@@ -140,6 +155,7 @@ impl Session {
             encoder_name: Mutex::new(String::new()),
             audio: Mutex::new(crate::ring::AudioRing::new(cfg.buffer_secs)),
             audio_type: Mutex::new(None),
+            match_out: Mutex::new(None),
         });
         let stats = Arc::new(Stats::new());
         let wake = Arc::new(Wake::new()?);
@@ -192,6 +208,14 @@ impl Session {
             }
         }
 
+        let match_live = Arc::new(AtomicBool::new(false));
+        let (sample_tx, sample_rx) = if full.is_some() {
+            let (tx, rx) = sync_channel(2);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
         let cap = {
             let w = wake.clone();
             let a = capture::CaptureArgs {
@@ -208,6 +232,7 @@ impl Session {
                 wake_encoder: Arc::new(move || w.set()),
                 stats: stats.clone(),
                 shutdown: shutdown.clone(),
+                sample_tx,
             };
             let label = label.to_string();
             std::thread::Builder::new()
@@ -311,6 +336,26 @@ impl Session {
             })
         };
 
+        let watcher = match (full, sample_rx) {
+            (Some(opts), Some(rx)) => {
+                log(format!(
+                    "[{label}] Apex full-match recording is on (max {} min). Waiting for match HUD.",
+                    opts.max_minutes
+                ));
+                let shutdown = shutdown.clone();
+                let shared = shared.clone();
+                let live = match_live.clone();
+                let id = id.to_string();
+                let label = label.to_string();
+                std::thread::Builder::new()
+                    .name("apex-match".into())
+                    .spawn(move || watch_match(opts, rx, shutdown, shared, live, id, label))
+                    .ok()
+            }
+            _ => None,
+        };
+        let full_match = watcher.is_some();
+
         Ok(Session {
             id: id.to_string(),
             name: label.to_string(),
@@ -325,8 +370,19 @@ impl Session {
             enc: Some(enc),
             printer: Some(printer),
             audio_thread,
+            watcher,
+            full_match,
+            match_live,
             cpu_start: cpu_time(),
         })
+    }
+
+    pub fn full_match(&self) -> bool {
+        self.full_match
+    }
+
+    pub fn match_recording(&self) -> bool {
+        self.match_live.load(Relaxed)
     }
 
     /// True once either worker thread has exited (window closed, error, aspect change).
@@ -432,6 +488,9 @@ impl Session {
         if let Some(h) = self.printer.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.watcher.take() {
+            let _ = h.join();
+        }
         let el = self.started.elapsed().as_secs_f64().max(0.001);
         let s = &self.stats;
         log(format!("---- summary [{}] ----", self.id));
@@ -457,5 +516,256 @@ impl Session {
         log(format!("submit CPU time  : {}", s.submit_ms.line()));
         log(format!("encode latency   : {}", s.encode_ms.line()));
         end
+    }
+}
+
+fn watch_match(
+    opts: FullMatch,
+    samples: Receiver<SampleFrame>,
+    shutdown: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    live: Arc<AtomicBool>,
+    id: String,
+    label: String,
+) {
+    // SAFETY: joins the process MTA so WinRT OCR can run on this thread.
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+    }
+    let mut detector = Detector::new(opts.max_minutes);
+    let mut writer: Option<JoinHandle<()>> = None;
+    let keep = Arc::new(AtomicBool::new(true));
+    let mut last_space_check = Instant::now();
+    let mut was_recording = false;
+
+    while !shutdown.load(Relaxed) {
+        let frame = match samples.recv_timeout(Duration::from_millis(400)) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        if detector.recording() && last_space_check.elapsed() >= Duration::from_secs(2) {
+            last_space_check = Instant::now();
+            if free_bytes(&opts.clips_dir).is_some_and(|b| b < MATCH_FREE_LOW) {
+                log(format!(
+                    "[{label}] disk space is low; saving the Apex match recorded so far"
+                ));
+                finish_match(&mut writer, &shared, &live, true, &keep);
+                detector = Detector::new(opts.max_minutes);
+                continue;
+            }
+        }
+        match detector.observe_frame(&frame, Instant::now()) {
+            Action::Start => {
+                if let Some(h) = on_match_start(&opts, &shared, &keep, &id, &label, &mut detector) {
+                    writer = Some(h);
+                    live.store(true, Relaxed);
+                }
+            }
+            Action::Save => on_match_end(&mut writer, &shared, &live, &keep, &label),
+            Action::Discard => {
+                log(format!(
+                    "[{label}] lobby or firing range detected, discarding the temporary match file"
+                ));
+                finish_match(&mut writer, &shared, &live, false, &keep);
+            }
+            Action::None => {}
+        }
+        let recording = detector.recording();
+        if recording != was_recording {
+            log(format!(
+                "[{label}] Apex state: {}",
+                if recording { "in match" } else { "lobby" }
+            ));
+            was_recording = recording;
+        }
+    }
+    if writer.is_some() {
+        log(format!(
+            "[{label}] recording stopped, saving the Apex match in progress"
+        ));
+        finish_match(&mut writer, &shared, &live, true, &keep);
+    }
+}
+
+/// 對局開始：建立整場 MP4 並開始寫入。之後若要加戰績或 Webhook，從這裡擴充。
+fn on_match_start(
+    opts: &FullMatch,
+    shared: &Arc<Shared>,
+    keep: &Arc<AtomicBool>,
+    id: &str,
+    label: &str,
+    detector: &mut Detector,
+) -> Option<JoinHandle<()>> {
+    if free_bytes(&opts.clips_dir).is_none_or(|b| b < MATCH_FREE_START) {
+        log(format!(
+            "[{label}] not enough disk space to start a full-match recording"
+        ));
+        *detector = Detector::new(opts.max_minutes);
+        return None;
+    }
+    keep.store(true, Relaxed);
+    match start_writer(opts, shared, keep, id, label) {
+        Ok(h) => {
+            log(format!(
+                "[{label}] Apex match started, writing the full match"
+            ));
+            Some(h)
+        }
+        Err(e) => {
+            log(format!("[{label}] could not start match file: {e}"));
+            *detector = Detector::new(opts.max_minutes);
+            None
+        }
+    }
+}
+
+/// 對局結束：停止寫檔並把整場存到 clips。之後若要加戰績或 Webhook，從這裡擴充。
+fn on_match_end(
+    writer: &mut Option<JoinHandle<()>>,
+    shared: &Shared,
+    live: &AtomicBool,
+    keep: &AtomicBool,
+    label: &str,
+) {
+    log(format!("[{label}] Apex match ended, saving"));
+    finish_match(writer, shared, live, true, keep);
+}
+
+fn finish_match(
+    writer: &mut Option<JoinHandle<()>>,
+    shared: &Shared,
+    live: &AtomicBool,
+    keep_file: bool,
+    keep: &AtomicBool,
+) {
+    keep.store(keep_file, Relaxed);
+    if let Ok(mut slot) = shared.match_out.lock() {
+        *slot = None;
+    }
+    live.store(false, Relaxed);
+    if let Some(h) = writer.take() {
+        let _ = h.join();
+    }
+}
+
+fn start_writer(
+    opts: &FullMatch,
+    shared: &Arc<Shared>,
+    keep: &Arc<AtomicBool>,
+    id: &str,
+    label: &str,
+) -> std::result::Result<JoinHandle<()>, String> {
+    let t0 = Instant::now();
+    let (vtype, atype) = loop {
+        let v = shared.media_type.lock().ok().and_then(|m| m.clone());
+        let a = shared.audio_type.lock().ok().and_then(|m| m.clone());
+        if let Some(v) = v {
+            // Give the audio thread a moment to publish its AAC type so the match file can include sound.
+            if a.is_some() || t0.elapsed() > Duration::from_secs(2) {
+                break (v, a);
+            }
+        }
+        if t0.elapsed() > Duration::from_secs(5) {
+            return Err("encoder produced no video format".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let (tx, rx) = sync_channel::<MatchPkt>(512);
+    let (ready_tx, ready_rx) = channel::<std::result::Result<(), String>>();
+    let path = clip_path_named(&opts.clips_dir, id, "match");
+    let dir = opts.clips_dir.clone();
+    let notify = opts.notify.clone();
+    let keep = keep.clone();
+    let label = label.to_string();
+    let handle = std::thread::Builder::new()
+        .name("match-writer".into())
+        .spawn(move || {
+            let _ = std::fs::create_dir_all(&dir);
+            let (vtype, atype) = (vtype, atype); // move the Send wrappers, not just their fields
+            let mut stream = match Stream::create(&vtype.0, atype.as_ref().map(|t| &t.0), &path) {
+                Ok(s) => {
+                    let _ = ready_tx.send(Ok(()));
+                    s
+                }
+                Err(e) => {
+                    log(format!(
+                        "[{label}] match file open failed: 0x{:08X} {}",
+                        e.code().0,
+                        e.message()
+                    ));
+                    let msg = format!("0x{:08X} {}", e.code().0, e.message());
+                    let _ = ready_tx.send(Err(msg.clone()));
+                    notify(Err(msg));
+                    return;
+                }
+            };
+            loop {
+                match rx.recv() {
+                    Ok(MatchPkt::Video(p)) => {
+                        if let Err(e) = stream.push_video(p) {
+                            log(format!(
+                                "[{label}] match write failed: 0x{:08X} {}",
+                                e.code().0,
+                                e.message()
+                            ));
+                            stream.abort();
+                            notify(Err(format!("0x{:08X} {}", e.code().0, e.message())));
+                            return;
+                        }
+                    }
+                    Ok(MatchPkt::Audio(p)) => {
+                        let _ = stream.push_audio(p);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let (nv, na) = stream.counts();
+            if !keep.load(Relaxed) || nv == 0 {
+                stream.abort();
+                if nv == 0 && keep.load(Relaxed) {
+                    notify(Err("nothing recorded yet".into()));
+                }
+                return;
+            }
+            match stream.finish() {
+                Ok(p) => {
+                    log(format!(
+                        "saved {} ({} video packets, {} audio, full match)",
+                        p.display(),
+                        nv,
+                        na
+                    ));
+                    notify(Ok(p));
+                }
+                Err(e) => {
+                    log(format!(
+                        "[{label}] match save FAILED 0x{:08X} {}",
+                        e.code().0,
+                        e.message()
+                    ));
+                    notify(Err(format!("0x{:08X} {}", e.code().0, e.message())));
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => {
+            if let Ok(mut slot) = shared.match_out.lock() {
+                *slot = Some(tx);
+            }
+            Ok(handle)
+        }
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => {
+            drop(tx);
+            let _ = handle.join();
+            Err("match writer did not start within 5 s".into())
+        }
     }
 }

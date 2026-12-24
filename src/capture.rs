@@ -1,6 +1,7 @@
 //! Windows Graphics Capture of the primary monitor. Frame pool of 3, event driven, paced to the target fps.
 
-use crate::convert::Converter;
+use crate::apex::SampleFrame;
+use crate::convert::{Converter, Sampler};
 use crate::encoder::Job;
 use crate::gpu::{Gpu, Sendable, Slots};
 use crate::stats::Stats;
@@ -48,6 +49,27 @@ pub struct CaptureArgs {
     pub wake_encoder: Arc<dyn Fn() + Send + Sync>,
     pub stats: Arc<Stats>,
     pub shutdown: Arc<AtomicBool>,
+    /// When set, about every 1 s a downscaled BGRA copy is sent for Apex match detection.
+    pub sample_tx: Option<SyncSender<SampleFrame>>,
+}
+
+const SAMPLE_W: u32 = 1280;
+const SAMPLE_GAP: i64 = 10_000_000; // 1 s in 100 ns units
+
+fn sample_size(src_w: u32, src_h: u32) -> (u32, u32) {
+    let w = SAMPLE_W.min(src_w.max(2)) & !1;
+    let h = ((w as u64 * src_h.max(2) as u64 / src_w.max(1) as u64) as u32).max(2) & !1;
+    (w, h)
+}
+
+fn send_ready(tx: &SyncSender<SampleFrame>, sampler: &mut Sampler) {
+    if let Some((width, height, bgra)) = sampler.try_take() {
+        let _ = tx.try_send(SampleFrame {
+            width,
+            height,
+            bgra,
+        });
+    }
 }
 
 pub fn run(a: CaptureArgs) -> Result<End> {
@@ -111,8 +133,23 @@ pub fn run(a: CaptureArgs) -> Result<End> {
             a.out_w,
             a.out_h,
         )?;
+        let mut sampler = if a.sample_tx.is_some() {
+            let (sw, sh) = sample_size(size.Width.max(2) as u32, size.Height.max(2) as u32);
+            match Sampler::new(&a.gpu, size.Width as u32, size.Height as u32, sw, sh) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    crate::util::log(format!(
+                        "apex sample: GPU downscale unavailable (0x{:08X}), match detection paused",
+                        e.code().0
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let dur = 10_000_000i64 / a.fps as i64;
-        let (mut next_due, mut last_ts) = (0i64, 0i64);
+        let (mut next_due, mut last_ts, mut last_sample) = (0i64, 0i64, 0i64);
 
         let mut end = End::Shutdown;
         'run: while !a.shutdown.load(Relaxed) {
@@ -170,6 +207,13 @@ pub fn run(a: CaptureArgs) -> Result<End> {
                         a.out_w,
                         a.out_h,
                     )?;
+                    if a.sample_tx.is_some() {
+                        let (sw, sh) =
+                            sample_size(size.Width.max(2) as u32, size.Height.max(2) as u32);
+                        sampler =
+                            Sampler::new(&a.gpu, size.Width as u32, size.Height as u32, sw, sh)
+                                .ok();
+                    }
                     frame.Close()?;
                     continue;
                 }
@@ -184,6 +228,13 @@ pub fn run(a: CaptureArgs) -> Result<End> {
                 let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
                 let tex: ID3D11Texture2D = access.GetInterface()?;
                 let result = conv.convert(&tex, &a.slots.0[slot]);
+                if let (Some(tx), Some(sampler)) = (&a.sample_tx, sampler.as_mut()) {
+                    send_ready(tx, sampler);
+                    if !sampler.pending() && (last_sample == 0 || ts - last_sample >= SAMPLE_GAP) {
+                        last_sample = ts;
+                        let _ = sampler.kick(&tex);
+                    }
+                }
                 frame.Close()?;
                 result?;
                 a.stats

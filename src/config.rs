@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TEXT: &str = include_str!("../config.toml");
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AudioCfg {
     pub game: bool,
     pub mic: bool,
@@ -18,7 +18,7 @@ pub struct AudioCfg {
 }
 
 /// Everything a recording session needs.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub height: u32,
     pub fps: u32,
@@ -28,7 +28,7 @@ pub struct Config {
     pub audio: AudioCfg,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub cfg: Config,
     pub save_key: u32,
@@ -38,6 +38,9 @@ pub struct Settings {
     pub beep: bool,
     pub notify: bool,
     pub below_normal: bool,
+    /// Apex Legends only: write a full-match MP4 when a match is detected.
+    pub apex_full_match: bool,
+    pub apex_max_minutes: u32,
 }
 
 impl Settings {
@@ -48,7 +51,7 @@ impl Settings {
                 fps: 60,
                 bitrate_kbps: 8000,
                 buffer_secs: 60,
-                gpu_prio: None,
+                gpu_prio: Some(-3),
                 audio: AudioCfg {
                     game: true,
                     mic: true,
@@ -64,6 +67,8 @@ impl Settings {
             beep: true,
             notify: true,
             below_normal: true,
+            apex_full_match: false,
+            apex_max_minutes: 40,
         }
     }
 }
@@ -107,11 +112,143 @@ struct Behaviour {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+struct Apex {
+    full_match: Option<bool>,
+    max_minutes: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct File {
     video: Video,
     audio: Audio,
     hotkeys: Hotkeys,
     behaviour: Behaviour,
+    apex: Apex,
+}
+
+/// 9 -> "F9", 0 -> "".
+pub fn key_name(n: u32) -> String {
+    if n == 0 {
+        String::new()
+    } else {
+        format!("F{n}")
+    }
+}
+
+/// Path written to config.toml: relative to the exe folder when possible.
+pub fn clips_dir_setting(dir: &Path, base: &Path) -> String {
+    match dir.strip_prefix(base) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().replace('/', "\\"),
+        _ => dir.to_string_lossy().into_owned(),
+    }
+}
+
+/// Same rule as parsing: empty falls back to `clips` next to the exe.
+pub fn resolve_clips_dir(text: &str, base: &Path) -> PathBuf {
+    let d = text.trim();
+    if d.is_empty() {
+        return base.join("clips");
+    }
+    let p = PathBuf::from(d);
+    if p.is_absolute() {
+        p
+    } else {
+        base.join(p)
+    }
+}
+
+pub(crate) fn toml_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_f32(v: f32) -> String {
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{v:.1}")
+    } else {
+        let s = format!("{v:.3}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Commented config.toml text for the given settings.
+pub fn render(s: &Settings, base: &Path) -> String {
+    let gpu = s.cfg.gpu_prio.unwrap_or(-3);
+    format!(
+        "\
+# AirClip settings. Open Settings from the tray menu, or edit this file and choose Reload settings.
+# Anything missing or invalid falls back to the default shown here and is reported in the log.
+
+[video]
+height = {height}          # output height; width follows the game's shape. 540 is lighter, 1080 is sharper
+fps = {fps}              # 30 or 60 recommended
+bitrate_kbps = {bitrate}   # constant bitrate. 720p60: 6000-10000. 540p30: 3000-4000
+buffer_secs = {buffer}      # how many seconds are kept in RAM (about 7.5 MB per 8 s at 8000 kbps)
+
+[audio]
+game = {game}           # the game's own sound (Discord and other apps are never recorded)
+mic = {mic}            # default microphone
+game_gain = {game_gain}       # 0.0 to 4.0
+mic_gain = {mic_gain}
+kbps = {kbps}            # 96, 128, 160 or 192
+offset_ms = {offset}         # delay sound by this many ms (negative = earlier), for fixing a constant A/V offset
+
+[hotkeys]
+save = {save}           # F1 to F12
+quit = {quit}             # empty = no quit hotkey; quit from the tray menu
+
+[behaviour]
+clips_dir = {clips}   # relative to this folder, or a full path such as \"D:\\\\Clips\"
+beep_on_save = {beep}   # short beep when a clip is written (the reliable signal while a game is fullscreen)
+notify_on_save = {notify} # tray balloon with the file name (Windows hides it while a game is fullscreen)
+below_normal_priority = {below}  # lets the game win any CPU contention
+gpu_priority = {gpu}      # -7 to 7. Default -3 lets the game keep the GPU; 0 uses the Windows default
+
+[apex]
+full_match = {full}    # Apex only: when a match starts, write the whole match to clips (about 60 MB per minute)
+max_minutes = {mins}      # stop and save if the end screen is missed. 5-180
+",
+        height = s.cfg.height,
+        fps = s.cfg.fps,
+        bitrate = s.cfg.bitrate_kbps,
+        buffer = s.cfg.buffer_secs,
+        game = s.cfg.audio.game,
+        mic = s.cfg.audio.mic,
+        game_gain = toml_f32(s.cfg.audio.game_gain),
+        mic_gain = toml_f32(s.cfg.audio.mic_gain),
+        kbps = s.cfg.audio.kbps,
+        offset = s.cfg.audio.offset_ms,
+        save = toml_string(&key_name(s.save_key)),
+        quit = toml_string(&key_name(s.quit_key)),
+        clips = toml_string(&clips_dir_setting(&s.clips_dir, base)),
+        beep = s.beep,
+        notify = s.notify,
+        below = s.below_normal,
+        gpu = gpu,
+        full = s.apex_full_match,
+        mins = s.apex_max_minutes,
+    )
+}
+
+/// Write config.toml. Fails if `check` rejects the settings or the folder is not writable.
+pub fn save(path: &Path, s: &Settings, base: &Path) -> Result<(), String> {
+    if let Some(problem) = check(s) {
+        return Err(problem);
+    }
+    std::fs::write(path, render(s, base)).map_err(|e| format!("cannot write config.toml ({e})"))
 }
 
 /// "F9" -> 9, "" -> 0 (disabled), anything else -> None.
@@ -241,10 +378,10 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
     );
     if let Some(g) = f.behaviour.gpu_priority {
         if (-7..=7).contains(&g) {
-            c.gpu_prio = (g != 0).then_some(g);
+            c.gpu_prio = Some(g);
         } else {
             warn.push(format!(
-                "config.toml: gpu_priority = {g} is not valid (-7 to 7); using the Windows default"
+                "config.toml: gpu_priority = {g} is not valid (-7 to 7); using -3 so the game keeps the GPU"
             ));
         }
     }
@@ -294,10 +431,25 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
         "",
         &mut warn,
     );
-    if let Some(d) = f.behaviour.clips_dir.filter(|d| !d.trim().is_empty()) {
-        let p = PathBuf::from(d.trim());
-        s.clips_dir = if p.is_absolute() { p } else { base.join(p) };
+    if let Some(d) = f.behaviour.clips_dir {
+        s.clips_dir = resolve_clips_dir(&d, base);
     }
+    take(
+        &mut s.apex_full_match,
+        f.apex.full_match,
+        "full_match",
+        |_| true,
+        "",
+        &mut warn,
+    );
+    take(
+        &mut s.apex_max_minutes,
+        f.apex.max_minutes,
+        "max_minutes",
+        |v| (5..=180).contains(&v),
+        "5-180",
+        &mut warn,
+    );
     (s, warn)
 }
 
@@ -334,6 +486,9 @@ pub fn check(s: &Settings) -> Option<String> {
         || (s.quit_key != 0 && s.quit_key == s.save_key)
     {
         return bad("hotkeys", "F1-F12 and different from each other");
+    }
+    if !(5..=180).contains(&s.apex_max_minutes) {
+        return bad("max_minutes", "5-180");
     }
     None
 }
@@ -381,9 +536,26 @@ mod tests {
         );
         assert_eq!(
             (s.save_key, s.quit_key, s.cfg.audio.kbps, s.cfg.gpu_prio),
-            (9, 0, 192, None)
+            (9, 0, 192, Some(-3))
         );
         assert_eq!(s.clips_dir, base.join("clips"));
+        assert!(!s.apex_full_match);
+        assert_eq!(s.apex_max_minutes, 40);
+    }
+
+    #[test]
+    fn apex_full_match_settings_parse_and_reject_bad_minutes() {
+        let (s, w) = parse(
+            "[apex]\nfull_match = true\nmax_minutes = 25\n",
+            Path::new("x"),
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert!(s.apex_full_match);
+        assert_eq!(s.apex_max_minutes, 25);
+        let (s, w) = parse("[apex]\nmax_minutes = 2\n", Path::new("x"));
+        assert!(!s.apex_full_match);
+        assert_eq!(s.apex_max_minutes, 40);
+        assert_eq!(w.len(), 1, "{w:?}");
     }
 
     #[test]
@@ -429,5 +601,43 @@ mod tests {
         assert_eq!(s.clips_dir, PathBuf::from("D:\\Clips"));
         let (s2, _) = parse("[behaviour]\nclips_dir = \"sub\"\n", Path::new("/app"));
         assert_eq!(s2.clips_dir, Path::new("/app").join("sub"));
+    }
+
+    #[test]
+    fn saved_defaults_roundtrip_without_warnings() {
+        let base = Path::new("C:\\app");
+        let d = Settings::defaults(base);
+        let text = render(&d, base);
+        let (s, warn) = parse(&text, base);
+        assert!(warn.is_empty(), "{warn:?}\n{text}");
+        assert_eq!(s, d);
+        assert!(text.contains("# AirClip settings"));
+        assert!(text.contains("clips_dir = \"clips\""));
+    }
+
+    #[test]
+    fn saved_custom_values_roundtrip() {
+        let base = Path::new("C:\\app");
+        let mut s = Settings::defaults(base);
+        s.cfg.height = 1080;
+        s.cfg.fps = 30;
+        s.cfg.audio.game_gain = 1.5;
+        s.cfg.audio.offset_ms = -40;
+        s.save_key = 8;
+        s.quit_key = 12;
+        s.clips_dir = base.join("other");
+        s.cfg.gpu_prio = Some(-3);
+        s.apex_full_match = true;
+        s.apex_max_minutes = 25;
+        let text = render(&s, base);
+        let (parsed, warn) = parse(&text, base);
+        assert!(warn.is_empty(), "{warn:?}\n{text}");
+        assert_eq!(parsed, s);
+        assert_eq!(
+            clips_dir_setting(&base.join("clips"), base),
+            "clips".to_string()
+        );
+        assert_eq!(key_name(0), "");
+        assert_eq!(key_name(9), "F9");
     }
 }

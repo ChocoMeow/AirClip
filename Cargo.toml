@@ -17,6 +17,7 @@ winresource = "0.1"
 windows-core = "=0.62.2"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+cpui = "0.4.3"
 
 [dependencies.windows]
 version = "=0.62.2"
@@ -28,6 +29,7 @@ features = [
   "Win32_System_Ole", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading",
   "Win32_System_Variant", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
   "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+  "Media_Ocr", "Graphics_Imaging", "Globalization", "Storage_Streams", "Security_Cryptography",
 ]
 
 [profile.release]
@@ -35,3 +37,27 @@ lto = true
 strip = true
 panic = "abort"
 codegen-units = 1
+
+# Settings UI crates are off the capture path; keep them small.
+[profile.release.package.cpui]
+opt-level = "s"
+[profile.release.package.cpui-render]
+opt-level = "s"
+[profile.release.package.cpui-icons]
+opt-level = "s"
+[profile.release.package.winit]
+opt-level = "s"
+[profile.release.package.accesskit]
+opt-level = "s"
+[profile.release.package.accesskit_windows]
+opt-level = "s"
+[profile.release.package.accesskit_winit]
+opt-level = "s"
+[profile.release.package.icu_segmenter]
+opt-level = "s"
+[profile.release.package.icu_segmenter_data]
+opt-level = "s"
+[profile.release.package.harfrust]
+opt-level = "s"
+[profile.release.package.skrifa]
+opt-level = "s"

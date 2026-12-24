@@ -183,12 +183,38 @@ pub fn memory_mb() -> (u64, u64) {
 }
 
 pub fn clip_path(dir: &std::path::Path, id: &str) -> PathBuf {
+    clip_path_named(dir, id, "")
+}
+
+pub fn clip_path_named(dir: &std::path::Path, id: &str, tag: &str) -> PathBuf {
     // SAFETY: no arguments.
     let t = unsafe { GetLocalTime() };
+    let mid = if tag.is_empty() {
+        String::new()
+    } else {
+        format!("_{tag}")
+    };
     dir.join(format!(
-        "{id}_{:04}{:02}{:02}_{:02}{:02}{:02}.mp4",
+        "{id}{mid}_{:04}{:02}{:02}_{:02}{:02}{:02}.mp4",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     ))
+}
+
+/// Bytes available to this process on the volume that holds `path`, if Windows can tell us.
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let dir = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent().unwrap_or(path).to_path_buf()
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let wide = HSTRING::from(dir.as_os_str());
+    let mut free = 0u64;
+    // SAFETY: wide is a valid directory path; out-param is a local.
+    unsafe { GetDiskFreeSpaceExW(&wide, Some(&mut free), None, None).ok()? };
+    Some(free)
 }
 
 /// Current QPC time in 100 ns units: the clock shared by capture timestamps and WASAPI packet times.

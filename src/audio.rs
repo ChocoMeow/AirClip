@@ -307,6 +307,7 @@ pub fn run(a: AudioArgs) -> Result<()> {
             aac.encode(&pcm, pts, |p| {
                 a.stats.a_packets.fetch_add(1, Relaxed);
                 a.stats.a_bytes.fetch_add(p.data.len() as u64, Relaxed);
+                crate::encoder::offer_match(&a.shared, crate::encoder::MatchPkt::Audio(p.clone()));
                 if let Ok(mut r) = a.shared.audio.lock() {
                     r.push(p);
                 }
