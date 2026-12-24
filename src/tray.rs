@@ -83,6 +83,8 @@ fn icon_for(state: State) -> HICON {
             for (st, rgb) in [
                 (State::Waiting, (144, 144, 144)),
                 (State::Recording, (224, 48, 48)),
+                (State::WaitingMatch, (240, 160, 32)),
+                (State::RecordingMatch, (224, 48, 48)),
                 (State::NoFrames, (240, 160, 32)),
                 (State::Paused, (64, 128, 224)),
             ] {

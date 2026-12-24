@@ -108,3 +108,30 @@ pub fn texture(
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut out))? };
     out.ok_or_else(windows::core::Error::empty)
 }
+
+/// CPU-readable copy of a GPU texture. Used only for occasional Apex match detection.
+pub fn staging(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..Default::default()
+    };
+    let mut out = None;
+    // SAFETY: desc and out are valid for the call.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut out))? };
+    out.ok_or_else(windows::core::Error::empty)
+}

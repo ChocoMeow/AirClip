@@ -7,7 +7,7 @@ use crate::stats::Stats;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::{implement, Error, Interface, Ref, Result, GUID, PWSTR};
@@ -32,6 +32,13 @@ pub struct Params {
     pub bitrate: u32,
 }
 
+/// Encoded packet headed for a full-match file. Dropped if the writer falls behind.
+#[derive(Clone)]
+pub enum MatchPkt {
+    Video(Packet),
+    Audio(Packet),
+}
+
 /// Shared with the main thread so a clip can be written at any time.
 pub struct Shared {
     pub ring: Mutex<Ring>,
@@ -39,6 +46,15 @@ pub struct Shared {
     pub encoder_name: Mutex<String>,
     pub audio: Mutex<AudioRing>,
     pub audio_type: Mutex<Option<Sendable<IMFMediaType>>>,
+    pub match_out: Mutex<Option<SyncSender<MatchPkt>>>,
+}
+
+pub fn offer_match(shared: &Shared, pkt: MatchPkt) {
+    if let Ok(g) = shared.match_out.lock() {
+        if let Some(tx) = g.as_ref() {
+            let _ = tx.try_send(pkt);
+        }
+    }
 }
 
 pub struct Wake(isize);
@@ -334,16 +350,18 @@ fn run_inner(a: EncoderArgs) -> Result<()> {
                             if key {
                                 a.stats.keyframes.fetch_add(1, Relaxed);
                             }
+                            let packet = Packet {
+                                data,
+                                pts,
+                                duration: frame_dur,
+                                key,
+                            };
+                            offer_match(&a.shared, MatchPkt::Video(packet.clone()));
                             a.shared
                                 .ring
                                 .lock()
                                 .map_err(|_| Error::empty())?
-                                .push(Packet {
-                                    data,
-                                    pts,
-                                    duration: frame_dur,
-                                    key,
-                                });
+                                .push(packet);
                         }
                         Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                             mft.SetOutputType(0, &mft.GetOutputAvailableType(0, 0)?, 0)?;

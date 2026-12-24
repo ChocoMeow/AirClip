@@ -25,3 +25,7 @@ beep_on_save = true   # short beep when a clip is written (the reliable signal w
 notify_on_save = true # tray balloon with the file name (Windows hides it while a game is fullscreen)
 below_normal_priority = true  # lets the game win any CPU contention
 gpu_priority = 0      # -7 to 7. 0 keeps the Windows default; negative makes recording yield to the game
+
+[apex]
+full_match = false    # Apex only: when a match starts, write the whole match to clips (about 60 MB per minute)
+max_minutes = 40      # stop and save if the end screen is missed. 5-180

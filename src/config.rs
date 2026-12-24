@@ -38,6 +38,9 @@ pub struct Settings {
     pub beep: bool,
     pub notify: bool,
     pub below_normal: bool,
+    /// Apex Legends only: write a full-match MP4 when a match is detected.
+    pub apex_full_match: bool,
+    pub apex_max_minutes: u32,
 }
 
 impl Settings {
@@ -64,6 +67,8 @@ impl Settings {
             beep: true,
             notify: true,
             below_normal: true,
+            apex_full_match: false,
+            apex_max_minutes: 40,
         }
     }
 }
@@ -107,11 +112,19 @@ struct Behaviour {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+struct Apex {
+    full_match: Option<bool>,
+    max_minutes: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct File {
     video: Video,
     audio: Audio,
     hotkeys: Hotkeys,
     behaviour: Behaviour,
+    apex: Apex,
 }
 
 /// "F9" -> 9, "" -> 0 (disabled), anything else -> None.
@@ -298,6 +311,22 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
         let p = PathBuf::from(d.trim());
         s.clips_dir = if p.is_absolute() { p } else { base.join(p) };
     }
+    take(
+        &mut s.apex_full_match,
+        f.apex.full_match,
+        "full_match",
+        |_| true,
+        "",
+        &mut warn,
+    );
+    take(
+        &mut s.apex_max_minutes,
+        f.apex.max_minutes,
+        "max_minutes",
+        |v| (5..=180).contains(&v),
+        "5-180",
+        &mut warn,
+    );
     (s, warn)
 }
 
@@ -334,6 +363,9 @@ pub fn check(s: &Settings) -> Option<String> {
         || (s.quit_key != 0 && s.quit_key == s.save_key)
     {
         return bad("hotkeys", "F1-F12 and different from each other");
+    }
+    if !(5..=180).contains(&s.apex_max_minutes) {
+        return bad("max_minutes", "5-180");
     }
     None
 }
@@ -384,6 +416,23 @@ mod tests {
             (9, 0, 192, None)
         );
         assert_eq!(s.clips_dir, base.join("clips"));
+        assert!(!s.apex_full_match);
+        assert_eq!(s.apex_max_minutes, 40);
+    }
+
+    #[test]
+    fn apex_full_match_settings_parse_and_reject_bad_minutes() {
+        let (s, w) = parse(
+            "[apex]\nfull_match = true\nmax_minutes = 25\n",
+            Path::new("x"),
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert!(s.apex_full_match);
+        assert_eq!(s.apex_max_minutes, 25);
+        let (s, w) = parse("[apex]\nmax_minutes = 2\n", Path::new("x"));
+        assert!(!s.apex_full_match);
+        assert_eq!(s.apex_max_minutes, 40);
+        assert_eq!(w.len(), 1, "{w:?}");
     }
 
     #[test]

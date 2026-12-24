@@ -5,7 +5,7 @@ use crate::capture::End;
 use crate::config::{self, Settings};
 use crate::detect;
 use crate::games::{self, Game};
-use crate::session::{Notify, Session, Target};
+use crate::session::{FullMatch, Notify, Session, Target};
 use crate::tray;
 use crate::util::{exe_dir, flush_log, foreground_title, log};
 use std::collections::VecDeque;
@@ -31,6 +31,8 @@ pub enum Flow {
 pub enum State {
     Waiting,
     Recording,
+    WaitingMatch,
+    RecordingMatch,
     NoFrames,
     Paused,
 }
@@ -403,6 +405,8 @@ impl App {
                 }
             ),
             State::Recording => format!("Recording {name}"),
+            State::WaitingMatch => format!("Waiting for {name} match"),
+            State::RecordingMatch => format!("Recording {name} match"),
             State::NoFrames => format!("{name}: no frames (minimised?)"),
             State::Paused => "Paused".to_string(),
         }
@@ -414,6 +418,12 @@ impl App {
         } else if let Some(s) = &self.session {
             if s.frame_age_secs().is_some_and(|a| a > 5) {
                 State::NoFrames
+            } else if s.full_match() {
+                if s.match_recording() {
+                    State::RecordingMatch
+                } else {
+                    State::WaitingMatch
+                }
             } else {
                 State::Recording
             }
@@ -539,7 +549,12 @@ impl App {
                 Some(f.pid),
             )
         };
-        match Session::start(&self.settings.cfg, target, &id, &name, pid) {
+        let full = (id == "apex" && self.settings.apex_full_match).then(|| FullMatch {
+            clips_dir: self.settings.clips_dir.clone(),
+            max_minutes: self.settings.apex_max_minutes,
+            notify: self.notifier(),
+        });
+        match Session::start(&self.settings.cfg, target, &id, &name, pid, full) {
             Ok(s) => {
                 log(format!(
                     "recording {name}. F{} saves the last {} s",
