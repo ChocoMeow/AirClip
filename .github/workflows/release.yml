@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,16 +27,64 @@ jobs:
         with:
           key: release-x86_64-pc-windows-msvc
 
+      - name: Read release version
+        id: version
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($version -ne $cargo) {
+            throw "Tag version $version does not match Cargo.toml version $cargo"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Build AirClip.exe
         run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Stage unsigned AirClip.exe
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\AirClip.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Release binary was not produced: $exe"
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $exe dist\AirClip.exe
+
+      - name: Upload unsigned artifact
+        id: upload-unsigned-artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirClip-unsigned-${{ github.sha }}
+          path: dist/AirClip.exe
+          archive: false
+
+      - name: Sign with SignPath Foundation
+        id: sign
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned-artifact.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed
+          skip-decompress: true
+          parameters: |
+            version: "${{ steps.version.outputs.version }}"
 
       - name: Publish GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          $exe = "target\x86_64-pc-windows-msvc\release\AirClip.exe"
+          $signed = "signed\AirClip.exe"
+          $unsigned = "dist\AirClip.exe"
+          $exe = if (Test-Path $signed) { $signed } else { $unsigned }
           if (-not (Test-Path $exe)) {
-            throw "Release binary was not produced: $exe"
+            throw "No release binary found to publish"
           }
           gh release create "${{ github.ref_name }}" $exe --title "${{ github.ref_name }}" --generate-notes
