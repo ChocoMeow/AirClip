@@ -365,11 +365,24 @@ impl App {
         for w in &warns {
             log(w);
         }
+        let restart_apex = self.session.as_ref().is_some_and(|sess| sess.id == "apex")
+            && (self.settings.apex_full_match != s.apex_full_match
+                || self.settings.apex_max_minutes != s.apex_max_minutes
+                || self.settings.clips_dir != s.clips_dir);
         self.settings = s;
         apply_priority(self.settings.below_normal);
         self.register_hotkeys();
         self.games = self.load_games();
         self.fails = 0;
+        if restart_apex {
+            if let Some(sess) = self.session.take() {
+                log("Apex match settings changed, restarting recording");
+                sess.stop();
+                self.candidate = None;
+                self.cooldown_until = Instant::now();
+                self.set_timer(1000);
+            }
+        }
         log("settings reloaded. Video and audio changes apply when the next recording starts.");
         let msg = if warns.is_empty() {
             "設定已重新載入".to_string()

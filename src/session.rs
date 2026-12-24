@@ -1,7 +1,7 @@
 //! One recording session = one game window: capture thread + encoder thread + ring buffer.
 //! Created when a game appears, stopped (and everything released) when it goes away.
 
-use crate::apex::{self, Action, Detector, SampleFrame};
+use crate::apex::{Action, Detector, SampleFrame};
 use crate::audio::{self, AudioArgs};
 use crate::capture::{self, End};
 use crate::encoder::{self, MatchPkt, Params, Shared, Wake};
@@ -339,7 +339,7 @@ impl Session {
         let watcher = match (full, sample_rx) {
             (Some(opts), Some(rx)) => {
                 log(format!(
-                    "[{label}] Apex full-match recording is on (max {} min). Waiting for legend select.",
+                    "[{label}] Apex full-match recording is on (max {} min). Waiting for match HUD.",
                     opts.max_minutes
                 ));
                 let shutdown = shutdown.clone();
@@ -538,23 +538,8 @@ fn watch_match(
     let mut detector = Detector::new(opts.max_minutes);
     let mut writer: Option<JoinHandle<()>> = None;
     let keep = Arc::new(AtomicBool::new(true));
-    let mut ocr_fail_logged = false;
     let mut last_space_check = Instant::now();
-
-    let finish = |writer: &mut Option<JoinHandle<()>>,
-                  shared: &Shared,
-                  live: &AtomicBool,
-                  keep_file: bool,
-                  keep: &AtomicBool| {
-        keep.store(keep_file, Relaxed);
-        if let Ok(mut slot) = shared.match_out.lock() {
-            *slot = None;
-        }
-        live.store(false, Relaxed);
-        if let Some(h) = writer.take() {
-            let _ = h.join();
-        }
-    };
+    let mut was_recording = false;
 
     while !shutdown.load(Relaxed) {
         let frame = match samples.recv_timeout(Duration::from_millis(400)) {
@@ -567,70 +552,102 @@ fn watch_match(
                 log(format!(
                     "[{label}] disk space is low; saving the Apex match recorded so far"
                 ));
-                finish(&mut writer, &shared, &live, true, &keep);
+                finish_match(&mut writer, &shared, &live, true, &keep);
                 detector = Detector::new(opts.max_minutes);
                 continue;
             }
         }
-        let text = match apex::read_text(&frame) {
-            Ok(t) => t,
-            Err(e) => {
-                if !ocr_fail_logged {
-                    log(format!(
-                        "[{label}] Apex OCR unavailable: 0x{:08X} {}. Full-match detection is paused.",
-                        e.code().0,
-                        e.message()
-                    ));
-                    ocr_fail_logged = true;
-                }
-                continue;
-            }
-        };
-        match detector.observe(apex::classify(&text), Instant::now()) {
+        match detector.observe_frame(&frame, Instant::now()) {
             Action::Start => {
-                if writer.is_some() {
-                    continue;
-                }
-                if free_bytes(&opts.clips_dir).is_none_or(|b| b < MATCH_FREE_START) {
-                    log(format!(
-                        "[{label}] not enough disk space to start a full-match recording"
-                    ));
-                    detector = Detector::new(opts.max_minutes);
-                    continue;
-                }
-                keep.store(true, Relaxed);
-                match start_writer(&opts, &shared, &keep, &id, &label) {
-                    Ok(h) => {
-                        writer = Some(h);
-                        live.store(true, Relaxed);
-                        log(format!(
-                            "[{label}] Apex match started, writing the full match"
-                        ));
-                    }
-                    Err(e) => {
-                        log(format!("[{label}] could not start match file: {e}"));
-                        detector = Detector::new(opts.max_minutes);
-                    }
+                if let Some(h) = on_match_start(&opts, &shared, &keep, &id, &label, &mut detector) {
+                    writer = Some(h);
+                    live.store(true, Relaxed);
                 }
             }
-            Action::Save => {
-                log(format!("[{label}] Apex match ended, saving"));
-                finish(&mut writer, &shared, &live, true, &keep);
-            }
+            Action::Save => on_match_end(&mut writer, &shared, &live, &keep, &label),
             Action::Discard => {
                 log(format!(
-                    "[{label}] firing range detected, discarding the temporary match file"
+                    "[{label}] lobby or firing range detected, discarding the temporary match file"
                 ));
-                finish(&mut writer, &shared, &live, false, &keep);
+                finish_match(&mut writer, &shared, &live, false, &keep);
             }
             Action::None => {}
+        }
+        let recording = detector.recording();
+        if recording != was_recording {
+            log(format!(
+                "[{label}] Apex state: {}",
+                if recording { "in match" } else { "lobby" }
+            ));
+            was_recording = recording;
         }
     }
     if writer.is_some() {
         log(format!(
             "[{label}] recording stopped, saving the Apex match in progress"
         ));
-        finish(&mut writer, &shared, &live, true, &keep);
+        finish_match(&mut writer, &shared, &live, true, &keep);
+    }
+}
+
+/// 對局開始：建立整場 MP4 並開始寫入。之後若要加戰績或 Webhook，從這裡擴充。
+fn on_match_start(
+    opts: &FullMatch,
+    shared: &Arc<Shared>,
+    keep: &Arc<AtomicBool>,
+    id: &str,
+    label: &str,
+    detector: &mut Detector,
+) -> Option<JoinHandle<()>> {
+    if free_bytes(&opts.clips_dir).is_none_or(|b| b < MATCH_FREE_START) {
+        log(format!(
+            "[{label}] not enough disk space to start a full-match recording"
+        ));
+        *detector = Detector::new(opts.max_minutes);
+        return None;
+    }
+    keep.store(true, Relaxed);
+    match start_writer(opts, shared, keep, id, label) {
+        Ok(h) => {
+            log(format!(
+                "[{label}] Apex match started, writing the full match"
+            ));
+            Some(h)
+        }
+        Err(e) => {
+            log(format!("[{label}] could not start match file: {e}"));
+            *detector = Detector::new(opts.max_minutes);
+            None
+        }
+    }
+}
+
+/// 對局結束：停止寫檔並把整場存到 clips。之後若要加戰績或 Webhook，從這裡擴充。
+fn on_match_end(
+    writer: &mut Option<JoinHandle<()>>,
+    shared: &Shared,
+    live: &AtomicBool,
+    keep: &AtomicBool,
+    label: &str,
+) {
+    log(format!("[{label}] Apex match ended, saving"));
+    finish_match(writer, shared, live, true, keep);
+}
+
+fn finish_match(
+    writer: &mut Option<JoinHandle<()>>,
+    shared: &Shared,
+    live: &AtomicBool,
+    keep_file: bool,
+    keep: &AtomicBool,
+) {
+    keep.store(keep_file, Relaxed);
+    if let Ok(mut slot) = shared.match_out.lock() {
+        *slot = None;
+    }
+    live.store(false, Relaxed);
+    if let Some(h) = writer.take() {
+        let _ = h.join();
     }
 }
 

@@ -62,12 +62,9 @@ pub fn primary(gpu_priority: Option<i32>) -> Result<Gpu> {
                 let _ = device
                     .cast::<ID3D11Multithread>()?
                     .SetMultithreadProtected(true);
-                if let Some(p) = gpu_priority {
-                    // -7..7, default 0. Lower means our GPU work yields to the game.
-                    let _ = device
-                        .cast::<IDXGIDevice>()?
-                        .SetGPUThreadPriority(p.clamp(-7, 7));
-                }
+                // -7..7. Missing config yields to the game; 0 keeps the Windows default.
+                let p = gpu_priority.unwrap_or(-3).clamp(-7, 7);
+                let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(p);
                 return Ok(Gpu {
                     name: String::from_utf16_lossy(&info.Description)
                         .trim_end_matches('\0')
@@ -109,7 +106,7 @@ pub fn texture(
     out.ok_or_else(windows::core::Error::empty)
 }
 
-/// CPU-readable copy of a GPU texture. Used only for occasional Apex match detection.
+/// CPU-readable copy of a GPU texture. Used only for the small Apex detection sample.
 pub fn staging(
     device: &ID3D11Device,
     width: u32,

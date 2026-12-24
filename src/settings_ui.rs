@@ -423,13 +423,13 @@ impl Editor {
             );
         });
         ui.card().children(|ui| {
-            let mut gpu = self.draft.settings.cfg.gpu_prio.unwrap_or(0);
+            let mut gpu = self.draft.settings.cfg.gpu_prio.unwrap_or(-3);
             ui.field("GPU 優先權")
-                .description("0 為 Windows 預設；負值讓錄影讓路給遊戲。下次開始錄影時生效。")
+                .description("預設 -3，讓遊戲優先使用 GPU。0 為 Windows 預設。下次開始錄影時生效。")
                 .children(|ui| {
                     ui.number_input(&mut gpu, -7..=7);
                 });
-            self.draft.settings.cfg.gpu_prio = (gpu != 0).then_some(gpu);
+            self.draft.settings.cfg.gpu_prio = Some(gpu);
         });
     }
 
@@ -437,12 +437,12 @@ impl Editor {
         page_title(
             ui,
             "Apex 整場錄影",
-            "只影響 games.toml 裡 id 為 apex 的遊戲。",
+            "只影響 games.toml 裡 id 為 apex 的遊戲。適用普通、積分賽、混合模式與訓練場以外的對局。",
         );
         ui.card().children(|ui| {
             ui.switch(
                 &mut self.draft.settings.apex_full_match,
-                "對局開始後把整場寫入 clips",
+                "對局 HUD 出現且大廳選單消失後把整場寫入 clips",
             );
             ui.field("最長分鐘數")
                 .description(
@@ -626,7 +626,7 @@ impl Editor {
                 });
                 ui.column().w_fill().p(16).gap(8).children(|ui| {
                     ui.text(
-                        "熱鍵、遊戲清單、提示音、通知與資料夾會立刻生效。影像與音訊在下次開始錄影時生效。",
+                        "熱鍵、遊戲清單、提示音、通知、資料夾與 Apex 整場錄影會立刻生效。影像與音訊在下次開始錄影時生效。",
                     )
                     .muted()
                     .text_sm();

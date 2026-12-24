@@ -51,7 +51,7 @@ impl Settings {
                 fps: 60,
                 bitrate_kbps: 8000,
                 buffer_secs: 60,
-                gpu_prio: None,
+                gpu_prio: Some(-3),
                 audio: AudioCfg {
                     game: true,
                     mic: true,
@@ -186,7 +186,7 @@ fn toml_f32(v: f32) -> String {
 
 /// Commented config.toml text for the given settings.
 pub fn render(s: &Settings, base: &Path) -> String {
-    let gpu = s.cfg.gpu_prio.unwrap_or(0);
+    let gpu = s.cfg.gpu_prio.unwrap_or(-3);
     format!(
         "\
 # AirClip settings. Open Settings from the tray menu, or edit this file and choose Reload settings.
@@ -215,7 +215,7 @@ clips_dir = {clips}   # relative to this folder, or a full path such as \"D:\\\\
 beep_on_save = {beep}   # short beep when a clip is written (the reliable signal while a game is fullscreen)
 notify_on_save = {notify} # tray balloon with the file name (Windows hides it while a game is fullscreen)
 below_normal_priority = {below}  # lets the game win any CPU contention
-gpu_priority = {gpu}      # -7 to 7. 0 keeps the Windows default; negative makes recording yield to the game
+gpu_priority = {gpu}      # -7 to 7. Default -3 lets the game keep the GPU; 0 uses the Windows default
 
 [apex]
 full_match = {full}    # Apex only: when a match starts, write the whole match to clips (about 60 MB per minute)
@@ -378,10 +378,10 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
     );
     if let Some(g) = f.behaviour.gpu_priority {
         if (-7..=7).contains(&g) {
-            c.gpu_prio = (g != 0).then_some(g);
+            c.gpu_prio = Some(g);
         } else {
             warn.push(format!(
-                "config.toml: gpu_priority = {g} is not valid (-7 to 7); using the Windows default"
+                "config.toml: gpu_priority = {g} is not valid (-7 to 7); using -3 so the game keeps the GPU"
             ));
         }
     }
@@ -536,7 +536,7 @@ mod tests {
         );
         assert_eq!(
             (s.save_key, s.quit_key, s.cfg.audio.kbps, s.cfg.gpu_prio),
-            (9, 0, 192, None)
+            (9, 0, 192, Some(-3))
         );
         assert_eq!(s.clips_dir, base.join("clips"));
         assert!(!s.apex_full_match);
