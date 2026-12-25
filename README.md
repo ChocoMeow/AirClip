@@ -7,7 +7,7 @@ AirClip 是一個 Windows 系統匣程式。它會等待 `games.toml` 裡列出�
 預設行為：
 
 - 輸出高度 720、60 FPS、H.264 CBR 8000 kbps，保留最近 60 秒
-- 同時錄遊戲聲與預設麥克風，混成一條 AAC
+- 同時錄遊戲聲與預設麥克風，混成一條 AAC；可另外開啟 Discord 聲音
 - 預設存檔熱鍵為 `F9`
 - 路徑以執行檔所在資料夾為準，適合解壓後直接使用
 - Apex 整場錄影預設關閉
@@ -18,7 +18,7 @@ AirClip 是一個 Windows 系統匣程式。它會等待 `games.toml` 裡列出�
 - 支援 Media Foundation 硬體 H.264 編碼的顯示卡與驅動
 - Windows N 版本需先安裝 Media Feature Pack
 
-程式使用 Windows Graphics Capture 擷取遊戲視窗，並以硬體 Media Foundation Transform 編碼。它不會注入、hook，也不會開啟具讀寫權限的遊戲行程控制代碼。
+程式以 Windows Graphics Capture 或 DXGI 桌面複製擷取畫面，並以硬體 Media Foundation Transform 編碼。它不會注入、hook，也不會開啟具讀寫權限的遊戲行程控制代碼。
 
 ## 下載與執行
 
@@ -66,7 +66,11 @@ AirClip 是一個 Windows 系統匣程式。它會等待 `games.toml` 裡列出�
 
 遊戲聲優先使用 process loopback，只收該遊戲行程樹的聲音。若系統不支援或啟動失敗，會改錄整個系統輸出，此時 Discord 等其他程式的聲音也會被錄進去。實際走哪一條路徑會寫在紀錄裡。
 
+若要錄隊友語音，在設定視窗開啟「錄製 Discord 聲音」，或把 `config.toml` 的 `[audio] discord` 設為 `true`。程式會另外用 process loopback 只收 Discord（含 PTB / Canary）行程樹的聲音，再跟遊戲聲、麥克風混在一起。Discord 稍後才開啟也會自動接上。其他程式的聲音仍不會進入片段。
+
 麥克風使用預設輸入裝置，可在設定視窗或 `config.toml` 關閉。
+
+Windows 10 無法關閉 Windows Graphics Capture 的黃色邊框，因此改用 DXGI 桌面複製擷取，遊戲畫面上不會出現黃框。Windows 11 仍使用 Graphics Capture，並關閉黃框。
 
 ## 從原始碼建置
 

@@ -8,10 +8,12 @@ bitrate_kbps = 8000   # constant bitrate. 720p60: 6000-10000. 540p30: 3000-4000
 buffer_secs = 60      # how many seconds are kept in RAM (about 7.5 MB per 8 s at 8000 kbps)
 
 [audio]
-game = true           # the game's own sound (Discord and other apps are never recorded)
+game = true           # the game's own sound
 mic = true            # default microphone
+discord = false       # Discord voice and sounds; other apps stay out of the clip
 game_gain = 1.0       # 0.0 to 4.0
 mic_gain = 1.0
+discord_gain = 1.0
 kbps = 192            # 96, 128, 160 or 192
 offset_ms = 0         # delay sound by this many ms (negative = earlier), for fixing a constant A/V offset
 

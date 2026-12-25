@@ -1,5 +1,5 @@
 //! AirClip: a tray program that waits for a game listed in games.toml, records its window (hardware H.264,
-//! game sound and microphone) into a RAM ring buffer and writes the last N seconds to MP4 on a hotkey.
+//! game sound, optional Discord and microphone) into a RAM ring buffer and writes the last N seconds to MP4 on a hotkey.
 //! Never opens a handle to the game process.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -11,6 +11,7 @@ mod capture;
 mod config;
 mod convert;
 mod detect;
+mod dup;
 mod encoder;
 mod games;
 mod gpu;

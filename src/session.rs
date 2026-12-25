@@ -216,11 +216,16 @@ impl Session {
             (None, None)
         };
 
+        let hwnd = match target {
+            Target::Window(h) => Some(h),
+            Target::PrimaryMonitor => None,
+        };
         let cap = {
             let w = wake.clone();
             let a = capture::CaptureArgs {
                 gpu: gpu.clone(),
                 item: Sendable(item),
+                hwnd,
                 aspect: src_w as f64 / src_h as f64,
                 out_w,
                 out_h,
@@ -251,7 +256,7 @@ impl Session {
                 .map_err(|_| windows::core::Error::empty())?
         };
 
-        let audio_thread = if cfg.audio.game || cfg.audio.mic {
+        let audio_thread = if cfg.audio.game || cfg.audio.mic || cfg.audio.discord {
             let a = AudioArgs {
                 cfg: cfg.audio.clone(),
                 pid: audio_pid,
@@ -277,10 +282,6 @@ impl Session {
             None
         };
 
-        let hwnd = match target {
-            Target::Window(h) => Some(h),
-            Target::PrimaryMonitor => None,
-        };
         let printer = {
             let (stats, shared, shutdown, label) = (
                 stats.clone(),

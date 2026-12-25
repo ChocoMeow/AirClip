@@ -217,21 +217,29 @@ pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
     Some(free)
 }
 
-/// Current QPC time in 100 ns units: the clock shared by capture timestamps and WASAPI packet times.
-pub fn qpc_now() -> i64 {
+fn qpc_freq() -> i64 {
     static FREQ: OnceLock<i64> = OnceLock::new();
-    let freq = *FREQ.get_or_init(|| {
+    *FREQ.get_or_init(|| {
         let mut f = 0i64;
         // SAFETY: valid out-param.
         unsafe {
             let _ = QueryPerformanceFrequency(&mut f);
         }
         f.max(1)
-    });
+    })
+}
+
+/// Convert a raw QPC tick count (DXGI LastPresentTime) into the 100 ns clock used everywhere else.
+pub fn qpc_ticks_to_100ns(ticks: i64) -> i64 {
+    (ticks as i128 * 10_000_000 / qpc_freq() as i128) as i64
+}
+
+/// Current QPC time in 100 ns units: the clock shared by capture timestamps and WASAPI packet times.
+pub fn qpc_now() -> i64 {
     let mut c = 0i64;
     // SAFETY: valid out-param.
     unsafe {
         let _ = QueryPerformanceCounter(&mut c);
     }
-    (c as i128 * 10_000_000 / freq as i128) as i64
+    qpc_ticks_to_100ns(c)
 }

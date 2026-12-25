@@ -5,9 +5,26 @@ use crate::gpu::{self, Gpu};
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use windows::core::{Interface, Result};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
+
+fn set_source_rect(
+    context: &ID3D11VideoContext,
+    processor: &ID3D11VideoProcessor,
+    rect: Option<RECT>,
+) {
+    // SAFETY: processor belongs to this context; a missing rect restores the full input frame.
+    unsafe {
+        match rect {
+            Some(r) => context.VideoProcessorSetStreamSourceRect(processor, 0, true, Some(&r)),
+            None => {
+                context.VideoProcessorSetStreamSourceRect(processor, 0, false, None::<*const RECT>)
+            }
+        }
+    }
+}
 
 pub struct Converter {
     device: ID3D11VideoDevice,
@@ -87,6 +104,9 @@ impl Converter {
             )?
         };
         let view = view.ok_or_else(windows::core::Error::empty)?;
+        if self.in_views.len() >= 8 {
+            self.in_views.clear();
+        }
         self.in_views.insert(key, view.clone());
         Ok(view)
     }
@@ -115,14 +135,20 @@ impl Converter {
         Ok(view)
     }
 
-    /// Convert `src` (BGRA, capture size) into the NV12 `dst` slot texture.
-    pub fn convert(&mut self, src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<()> {
+    /// Convert `src` (BGRA) into the NV12 `dst` slot. `crop` selects a sub-rectangle of `src`.
+    pub fn convert(
+        &mut self,
+        src: &ID3D11Texture2D,
+        dst: &ID3D11Texture2D,
+        crop: Option<RECT>,
+    ) -> Result<()> {
         let out = self.output_view(dst)?;
         let input = match self.input_view(src) {
             Ok(v) => v,
             Err(_) => {
                 // Fallback: one extra GPU-side copy into a texture we created ourselves.
                 if self.staging.is_none() {
+                    crate::util::log("capture: desktop texture needs a GPU copy before convert");
                     self.staging = Some(gpu::texture(
                         &self.gpu_device,
                         self.src_w,
@@ -139,6 +165,7 @@ impl Converter {
                 self.input_view(&staging)?
             }
         };
+        set_source_rect(&self.context, &self.processor, crop);
         // SAFETY: the stream owns one reference to the input view, released right after the blit.
         unsafe {
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
@@ -257,12 +284,15 @@ impl Sampler {
             )?
         };
         let view = view.ok_or_else(windows::core::Error::empty)?;
+        if self.in_views.len() >= 8 {
+            self.in_views.clear();
+        }
         self.in_views.insert(key, view.clone());
         Ok(view)
     }
 
     /// Shrink `src` on the GPU and start a copy into the staging texture. Does not wait for the GPU.
-    pub fn kick(&mut self, src: &ID3D11Texture2D) -> Result<()> {
+    pub fn kick(&mut self, src: &ID3D11Texture2D, crop: Option<RECT>) -> Result<()> {
         let input = match self.input_view(src) {
             Ok(v) => v,
             Err(_) => {
@@ -283,6 +313,7 @@ impl Sampler {
                 self.input_view(&fallback)?
             }
         };
+        set_source_rect(&self.context, &self.processor, crop);
         // SAFETY: the stream owns one reference to the input view, released right after the blit.
         unsafe {
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
@@ -370,7 +401,7 @@ mod tests {
         };
         let src = gpu::texture(&gpu.device, 2560, 1440, DXGI_FORMAT_B8G8R8A8_UNORM).expect("src");
         let mut sampler = Sampler::new(&gpu, 2560, 1440, 1280, 720).expect("sampler");
-        sampler.kick(&src).expect("kick");
+        sampler.kick(&src, None).expect("kick");
         // SAFETY: flush so the staging copy can complete before the wait loop.
         unsafe { gpu.context.Flush() };
         let mut got = None;

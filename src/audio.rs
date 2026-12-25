@@ -216,7 +216,9 @@ fn open_game(pid: Option<u32>, vol: f32) -> Result<Source> {
     if let Some(pid) = pid {
         match process_client(pid).and_then(|c| Source::open(c, true, "game", vol)) {
             Ok(s) => {
-                log(format!("audio: game sound via process loopback (pid {pid}), Discord and other apps are not recorded"));
+                log(format!(
+                    "audio: game sound via process loopback (pid {pid}), other apps are not recorded"
+                ));
                 return Ok(s);
             }
             Err(e) => log(format!(
@@ -228,6 +230,39 @@ fn open_game(pid: Option<u32>, vol: f32) -> Result<Source> {
     let s = Source::open(endpoint_client(eRender)?, true, "system", vol)?;
     log("audio: recording all system sound (includes Discord and other apps)");
     Ok(s)
+}
+
+fn open_discord(vol: f32) -> Result<Source> {
+    let pid =
+        crate::detect::discord_pid().ok_or_else(|| Error::new(E_FAIL, "Discord is not running"))?;
+    let s = process_client(pid).and_then(|c| Source::open(c, true, "discord", vol))?;
+    log(format!(
+        "audio: Discord sound via process loopback (pid {pid})"
+    ));
+    Ok(s)
+}
+
+fn add_discord(sources: &mut Vec<Source>, cfg: &AudioCfg, start: bool) {
+    if !cfg.discord
+        || sources
+            .iter()
+            .any(|s| s.name == "system" || (s.name == "discord" && !s.dead))
+    {
+        return;
+    }
+    sources.retain(|s| s.name != "discord");
+    match open_discord(cfg.discord_gain) {
+        Ok(s) => {
+            // SAFETY: the client was initialised on this thread.
+            if !start || unsafe { s.client.Start() }.is_ok() {
+                sources.push(s);
+            }
+        }
+        Err(_) if !start => {
+            log("audio: Discord is not running yet; voice will be added when it starts")
+        }
+        Err(_) => {}
+    }
 }
 
 pub fn run(a: AudioArgs) -> Result<()> {
@@ -265,7 +300,8 @@ pub fn run(a: AudioArgs) -> Result<()> {
             )),
         }
     }
-    if sources.is_empty() {
+    add_discord(&mut sources, &a.cfg, false);
+    if sources.is_empty() && !a.cfg.discord {
         log(format!(
             "[{}] no audio source available, recording video only",
             a.label
@@ -288,9 +324,14 @@ pub fn run(a: AudioArgs) -> Result<()> {
     }
     let offset = a.cfg.offset_ms * 10_000;
     let (mut out_idx, mut mixed, mut pcm) = (0i64, vec![0i32; BLOCK * 2], vec![0i16; BLOCK * 2]);
+    let mut last_discord_try = std::time::Instant::now();
     while !a.shutdown.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(20));
         let now = qpc_now();
+        if last_discord_try.elapsed() >= Duration::from_secs(2) {
+            last_discord_try = std::time::Instant::now();
+            add_discord(&mut sources, &a.cfg, true);
+        }
         for s in sources.iter_mut() {
             s.drain(t0, now, &a.stats);
         }

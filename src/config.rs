@@ -10,8 +10,10 @@ pub const DEFAULT_TEXT: &str = include_str!("../config.toml");
 pub struct AudioCfg {
     pub game: bool,
     pub mic: bool,
+    pub discord: bool,
     pub game_gain: f32,
     pub mic_gain: f32,
+    pub discord_gain: f32,
     pub kbps: u32,
     /// Positive delays the audio relative to the video.
     pub offset_ms: i64,
@@ -55,8 +57,10 @@ impl Settings {
                 audio: AudioCfg {
                     game: true,
                     mic: true,
+                    discord: false,
                     game_gain: 1.0,
                     mic_gain: 1.0,
+                    discord_gain: 1.0,
                     kbps: 192,
                     offset_ms: 0,
                 },
@@ -87,8 +91,10 @@ struct Video {
 struct Audio {
     game: Option<bool>,
     mic: Option<bool>,
+    discord: Option<bool>,
     game_gain: Option<f32>,
     mic_gain: Option<f32>,
+    discord_gain: Option<f32>,
     kbps: Option<u32>,
     offset_ms: Option<i64>,
 }
@@ -199,10 +205,12 @@ bitrate_kbps = {bitrate}   # constant bitrate. 720p60: 6000-10000. 540p30: 3000-
 buffer_secs = {buffer}      # how many seconds are kept in RAM (about 7.5 MB per 8 s at 8000 kbps)
 
 [audio]
-game = {game}           # the game's own sound (Discord and other apps are never recorded)
+game = {game}           # the game's own sound
 mic = {mic}            # default microphone
+discord = {discord}        # Discord voice and sounds; other apps stay out of the clip
 game_gain = {game_gain}       # 0.0 to 4.0
 mic_gain = {mic_gain}
+discord_gain = {discord_gain}
 kbps = {kbps}            # 96, 128, 160 or 192
 offset_ms = {offset}         # delay sound by this many ms (negative = earlier), for fixing a constant A/V offset
 
@@ -227,8 +235,10 @@ max_minutes = {mins}      # stop and save if the end screen is missed. 5-180
         buffer = s.cfg.buffer_secs,
         game = s.cfg.audio.game,
         mic = s.cfg.audio.mic,
+        discord = s.cfg.audio.discord,
         game_gain = toml_f32(s.cfg.audio.game_gain),
         mic_gain = toml_f32(s.cfg.audio.mic_gain),
+        discord_gain = toml_f32(s.cfg.audio.discord_gain),
         kbps = s.cfg.audio.kbps,
         offset = s.cfg.audio.offset_ms,
         save = toml_string(&key_name(s.save_key)),
@@ -345,6 +355,14 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
         &mut warn,
     );
     take(
+        &mut c.audio.discord,
+        f.audio.discord,
+        "discord",
+        |_| true,
+        "",
+        &mut warn,
+    );
+    take(
         &mut c.audio.game_gain,
         f.audio.game_gain,
         "game_gain",
@@ -356,6 +374,14 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
         &mut c.audio.mic_gain,
         f.audio.mic_gain,
         "mic_gain",
+        |v| (0.0..=4.0).contains(&v),
+        "0.0-4.0",
+        &mut warn,
+    );
+    take(
+        &mut c.audio.discord_gain,
+        f.audio.discord_gain,
+        "discord_gain",
         |v| (0.0..=4.0).contains(&v),
         "0.0-4.0",
         &mut warn,
@@ -472,7 +498,10 @@ pub fn check(s: &Settings) -> Option<String> {
     if ![96, 128, 160, 192].contains(&c.audio.kbps) {
         return bad("audio kbps", "96, 128, 160 or 192");
     }
-    if !(0.0..=4.0).contains(&c.audio.game_gain) || !(0.0..=4.0).contains(&c.audio.mic_gain) {
+    if !(0.0..=4.0).contains(&c.audio.game_gain)
+        || !(0.0..=4.0).contains(&c.audio.mic_gain)
+        || !(0.0..=4.0).contains(&c.audio.discord_gain)
+    {
         return bad("gain", "0.0-4.0");
     }
     if !(-300..=300).contains(&c.audio.offset_ms) {
@@ -541,6 +570,19 @@ mod tests {
         assert_eq!(s.clips_dir, base.join("clips"));
         assert!(!s.apex_full_match);
         assert_eq!(s.apex_max_minutes, 40);
+        assert!(!s.cfg.audio.discord);
+        assert_eq!(s.cfg.audio.discord_gain, 1.0);
+    }
+
+    #[test]
+    fn discord_audio_settings_parse() {
+        let (s, w) = parse(
+            "[audio]\ndiscord = true\ndiscord_gain = 1.5\n",
+            Path::new("x"),
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert!(s.cfg.audio.discord);
+        assert_eq!(s.cfg.audio.discord_gain, 1.5);
     }
 
     #[test]

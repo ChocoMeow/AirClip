@@ -337,11 +337,15 @@ impl Editor {
         page_title(
             ui,
             "音訊",
-            "只錄遊戲聲與預設麥克風，其他程式的聲音不會進入片段。",
+            "預設只錄遊戲聲與麥克風。開啟 Discord 後會另外收 Discord 的聲音。",
         );
         ui.card().children(|ui| {
             ui.switch(&mut self.draft.settings.cfg.audio.game, "錄製遊戲聲");
             ui.switch(&mut self.draft.settings.cfg.audio.mic, "錄製預設麥克風");
+            ui.switch(
+                &mut self.draft.settings.cfg.audio.discord,
+                "錄製 Discord 聲音",
+            );
         });
         let a = &mut self.draft.settings.cfg.audio;
         ui.card().children(|ui| {
@@ -354,6 +358,11 @@ impl Editor {
                 .description("0.0 到 4.0。")
                 .children(|ui| {
                     ui.slider(&mut a.mic_gain, 0.0..=4.0).step(0.1);
+                });
+            ui.field("Discord 音量")
+                .description("0.0 到 4.0。Discord 需先開啟；之後才開也會自動接上。")
+                .children(|ui| {
+                    ui.slider(&mut a.discord_gain, 0.0..=4.0).step(0.1);
                 });
             ui.field("AAC 位元率").children(|ui| {
                 ui.segmented(&mut a.kbps).children(|group| {
