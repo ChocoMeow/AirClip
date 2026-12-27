@@ -23,7 +23,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+};
 
 /// Why the capture loop returned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,7 +72,6 @@ struct Crop {
 enum Grab {
     Frame(i64),
     Timeout,
-    CursorOnly,
 }
 
 struct Dup {
@@ -80,8 +81,8 @@ struct Dup {
     crop: Crop,
 }
 
-const SAMPLE_W: u32 = 960;
-const SAMPLE_GAP: i64 = 20_000_000; // 2 s in 100 ns units
+const SAMPLE_W: u32 = 1280;
+const SAMPLE_GAP: i64 = 10_000_000; // 1 s in 100 ns units (matches apex.rs)
 
 fn hwnd(h: isize) -> HWND {
     HWND(h as *mut _)
@@ -202,7 +203,7 @@ impl Dup {
 
     /// Acquire the latest desktop frame, copy only the game crop into our private texture,
     /// release the DWM frame immediately, and flush the tiny copy so DWM is never blocked
-    /// behind downstream VideoProcessorBlt or Apex sampling work.
+    /// behind downstream VideoProcessorBlt or match-detection sampling work.
     fn grab(&mut self, a: &CaptureArgs, timeout_ms: u32) -> Result<Grab> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None::<IDXGIResource>;
@@ -214,14 +215,10 @@ impl Dup {
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(Grab::Timeout),
             Err(e) => return Err(e),
         }
-        // Hardware cursor-only moves deliver LastPresentTime == 0 and AccumulatedFrames == 0.
-        // Release immediately with zero GPU work so mouse movement never triggers a copy or blit.
-        if info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
-            drop(resource);
-            let _ = unsafe { self.dup.ReleaseFrame() };
-            return Ok(Grab::CursorOnly);
-        }
         // Keep every COM reference to DWM's desktop surface scoped strictly before ReleaseFrame().
+        // Do NOT skip frames when `LastPresentTime == 0 && AccumulatedFrames == 0`: some fullscreen
+        // DX12 / direct-flip frames and cursor-paced updates still carry a valid desktop surface
+        // (matching the original dup.rs), and loop pacing already caps work at `a.fps`.
         let copied = (|| -> Result<i64> {
             let desktop: ID3D11Texture2D = resource
                 .take()
@@ -266,6 +263,7 @@ struct Sink {
     conv: Converter,
     sampler: Option<Sampler>,
     last_sample: i64,
+    sample_kick_failed: bool,
     spare_buf: Option<Vec<u8>>,
 }
 
@@ -286,6 +284,7 @@ impl Sink {
             conv: Converter::new(&a.gpu, w, h, a.out_w, a.out_h)?,
             sampler,
             last_sample: 0,
+            sample_kick_failed: false,
             spare_buf: None,
         })
     }
@@ -310,7 +309,18 @@ impl Sink {
                     && (self.last_sample == 0 || ts - self.last_sample >= SAMPLE_GAP)
                 {
                     self.last_sample = ts;
-                    let _ = sampler.kick(tex);
+                    if let Err(e) = sampler.kick(tex) {
+                        if !self.sample_kick_failed {
+                            self.sample_kick_failed = true;
+                            crate::util::log(format!(
+                                "match sample: GPU kick failed (0x{:08X} {})",
+                                e.code().0,
+                                e.message()
+                            ));
+                        }
+                    } else {
+                        self.sample_kick_failed = false;
+                    }
                 }
             }
         }
@@ -387,6 +397,11 @@ fn window_ok(h: isize) -> Option<bool> {
     }
 }
 
+fn window_foreground(h: isize) -> bool {
+    // SAFETY: plain foreground window query.
+    unsafe { GetForegroundWindow() == hwnd(h) }
+}
+
 pub fn run(a: CaptureArgs) -> Result<End> {
     // SAFETY: joins the process MTA for this thread.
     unsafe {
@@ -404,8 +419,11 @@ pub fn run(a: CaptureArgs) -> Result<End> {
     }
     let mut sink = Sink::new(&a, dup.crop.w, dup.crop.h)?;
     let dur = 10_000_000i64 / a.fps.max(1) as i64;
-    let cursor_sleep_ms = ((dur / 20_000).clamp(4, 16)) as u64;
     let (mut next_due, mut last_ts, mut last_push_ts) = (0i64, 0i64, 0i64);
+    let mut last_frame_at = Instant::now();
+    let mut last_reopen_at = Instant::now()
+        .checked_sub(Duration::from_secs(30))
+        .unwrap_or_else(Instant::now);
     let mut last_win_check = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
@@ -424,6 +442,7 @@ pub fn run(a: CaptureArgs) -> Result<End> {
                     }
                     Some(false) => {
                         next_due = 0;
+                        last_frame_at = Instant::now();
                         std::thread::sleep(Duration::from_millis(50));
                         continue;
                     }
@@ -459,6 +478,7 @@ pub fn run(a: CaptureArgs) -> Result<End> {
                 } else {
                     raw_ts
                 };
+                last_frame_at = Instant::now();
                 note_frame(&a, &mut last_ts, ts);
                 sink.push(&a, &dup.copy, ts)?;
                 last_push_ts = ts;
@@ -470,13 +490,27 @@ pub fn run(a: CaptureArgs) -> Result<End> {
                 };
                 sink.poll_sample(&a);
             }
-            Ok(Grab::CursorOnly) => {
-                // Avoid spinning if the screen is static while a high-polling-rate mouse moves.
-                std::thread::sleep(Duration::from_millis(cursor_sleep_ms));
+            Ok(Grab::Timeout) => {
+                // Fullscreen mode transitions can stall DXGI duplication on WAIT_TIMEOUT without
+                // returning DXGI_ERROR_ACCESS_LOST; drop the old duplication before reopening so
+                // DXGI releases its desktop-duplication slot cleanly.
+                if last_frame_at.elapsed() >= Duration::from_secs(4)
+                    && last_reopen_at.elapsed() >= Duration::from_secs(10)
+                    && a.hwnd.is_none_or(window_foreground)
+                {
+                    last_reopen_at = Instant::now();
+                    crate::util::log(
+                        "capture: no frames for 4 s while foreground, reopening desktop duplication",
+                    );
+                    drop(dup);
+                    dup = Dup::open(&a)?;
+                    sink.resize(&a, dup.crop.w, dup.crop.h)?;
+                    next_due = 0;
+                }
             }
-            Ok(Grab::Timeout) => {}
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                 crate::util::log("capture: desktop duplication lost, reopening");
+                drop(dup);
                 dup = Dup::open(&a)?;
                 sink.resize(&a, dup.crop.w, dup.crop.h)?;
                 next_due = 0;

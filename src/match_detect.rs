@@ -185,7 +185,7 @@ impl MatchRule {
 }
 
 /// Single sample evaluation. Unit tests can construct this directly without running Windows OCR.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Probe {
     pub health: bool,
     pub weapon: bool,
@@ -505,6 +505,7 @@ pub struct Detector {
     ignore_checked: bool,
     started: Option<Instant>,
     max: Duration,
+    last_probe: Probe,
 }
 
 const NEED: u32 = 2;
@@ -523,6 +524,19 @@ impl Detector {
             ignore_checked: false,
             started: None,
             max,
+            last_probe: Probe::default(),
+        }
+    }
+
+    pub fn last_probe(&self) -> Probe {
+        self.last_probe
+    }
+
+    pub fn phase_name(&self) -> &'static str {
+        match self.phase {
+            Phase::InLobby => "lobby",
+            Phase::InMatch => "in_match",
+            Phase::Spectating => "spectating",
         }
     }
 
@@ -615,6 +629,7 @@ impl Detector {
     }
 
     pub fn observe(&mut self, probe: Probe, now: Instant) -> Action {
+        self.last_probe = probe;
         if self.recording()
             && self
                 .started

@@ -624,6 +624,7 @@ fn watch_screen_match(a: WatchArgs) {
     let keep = Arc::new(AtomicBool::new(true));
     let mut last_space_check = Instant::now();
     let mut was_recording = false;
+    let mut last_logged: Option<(crate::match_detect::Probe, &'static str)> = None;
 
     while !shutdown.load(Relaxed) {
         let frame = match samples.recv_timeout(Duration::from_millis(500)) {
@@ -642,8 +643,24 @@ fn watch_screen_match(a: WatchArgs) {
                 continue;
             }
         }
+        let (fw, fh) = (frame.width, frame.height);
         let action = detector.observe_frame(&frame, Instant::now());
         let _ = recycle_tx.try_send(frame.bgra);
+        let snap = (detector.last_probe(), detector.phase_name());
+        if last_logged != Some(snap) {
+            let (p, phase) = snap;
+            log(format!(
+                "[{label}] match probe ({fw}x{fh}, {phase}): health={} weapon={} start={} lobby={} ignore={} spectate={} end={}",
+                p.health,
+                p.weapon,
+                p.start_text,
+                p.lobby_menu,
+                p.ignore_mode,
+                p.spectating,
+                p.match_end
+            ));
+            last_logged = Some(snap);
+        }
         match action {
             Action::Start => {
                 if let Some(h) = open_match_writer(&opts, &shared, &keep, &id, &label) {

@@ -34,6 +34,7 @@ impl VideoBlt {
         out_w: u32,
         out_h: u32,
         out_cs: D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        usage: D3D11_VIDEO_USAGE,
     ) -> Result<Self> {
         // SAFETY: descriptor and colour-space values are fully initialised.
         unsafe {
@@ -45,7 +46,7 @@ impl VideoBlt {
                 InputHeight: src_h,
                 OutputWidth: out_w,
                 OutputHeight: out_h,
-                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+                Usage: usage,
                 ..Default::default()
             };
             let enumerator = device.CreateVideoProcessorEnumerator(&desc)?;
@@ -155,6 +156,7 @@ impl Converter {
             out_w,
             out_h,
             BT709_LIMITED,
+            D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         )?))
     }
 
@@ -178,7 +180,17 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new(gpu: &Gpu, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<Self> {
-        let blt = VideoBlt::new(gpu, src_w, src_h, dst_w, dst_h, RGB_FULL)?;
+        // Use normal playback filtering (matching apex.rs) so thin HUD health bars and small OCR
+        // text stay sharp when downscaled from 1440p/4K.
+        let blt = VideoBlt::new(
+            gpu,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            RGB_FULL,
+            D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        )?;
         let dst = gpu::texture(&gpu.device, dst_w, dst_h, DXGI_FORMAT_B8G8R8A8_UNORM)?;
         let staging = gpu::staging(&gpu.device, dst_w, dst_h, DXGI_FORMAT_B8G8R8A8_UNORM)?;
         Ok(Self {
@@ -280,8 +292,26 @@ mod tests {
             eprintln!("skipping GPU sampler test: no D3D11 video device");
             return;
         };
-        let src = gpu::texture(&gpu.device, 2560, 1440, DXGI_FORMAT_B8G8R8A8_UNORM).expect("src");
-        let mut sampler = Sampler::new(&gpu, 2560, 1440, 1280, 720).expect("sampler");
+        let (sw, sh) = (2560u32, 1440u32);
+        let src = gpu::texture(&gpu.device, sw, sh, DXGI_FORMAT_B8G8R8A8_UNORM).expect("src");
+        // Paint a dark combat panel with a white health bar inside the Apex health ROI and verify
+        // the GPU downscale preserves it accurately.
+        let mut pixels = vec![20u8; (sw * sh * 4) as usize];
+        for y in 1315..1330 {
+            for x in 140..440 {
+                let i = ((y * sw + x) * 4) as usize;
+                pixels[i] = 235;
+                pixels[i + 1] = 235;
+                pixels[i + 2] = 235;
+                pixels[i + 3] = 255;
+            }
+        }
+        // SAFETY: `pixels` holds `sw * sh * 4` BGRA bytes matching `src`.
+        unsafe {
+            gpu.context
+                .UpdateSubresource(&src, 0, None, pixels.as_ptr().cast(), sw * 4, 0);
+        }
+        let mut sampler = Sampler::new(&gpu, sw, sh, 1280, 720).expect("sampler");
         sampler.kick(&src).expect("kick");
         // SAFETY: flush so the staging copy can complete before the wait loop.
         unsafe { gpu.context.Flush() };
@@ -295,5 +325,20 @@ mod tests {
         }
         let (w, h, bgra) = got.expect("GPU sample");
         assert_eq!((w, h, bgra.len()), (1280, 720, 1280 * 720 * 4));
+        let sample = crate::match_detect::SampleFrame {
+            width: w,
+            height: h,
+            bgra,
+        };
+        let roi = crate::match_detect::Roi {
+            x0: 0.05,
+            y0: 0.90,
+            x1: 0.18,
+            y1: 0.95,
+        };
+        assert!(
+            crate::match_detect::health_bar_present(&sample, roi),
+            "GPU-downscaled white health bar must pass health_bar_present"
+        );
     }
 }

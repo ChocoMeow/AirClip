@@ -3,16 +3,18 @@
 //! and this host stays on main. Closing hides the window so the host can show it again.
 
 use crate::config::{self, Settings};
+use crate::detect::{self, OpenWindow, RgbaImage};
 use crate::games::{self, Game};
 use crate::match_detect::{MatchMode, MatchRule, Roi};
 use crate::tray;
 use crate::util::log;
 use cpui::{
-    App, AppControl, Appearance, Bitmap, FileDialog, FontSpec, IconName, Locale, Options, Ui,
-    Waker, Window,
+    App, AppControl, Appearance, Bitmap, CursorIcon, FileDialog, FontSpec, IconName, Locale,
+    Options, Ui, Waker, Window,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, MutexGuard};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -20,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const UNSAVED: &str = "unsaved";
 const CLIPS_FOLDER: &str = "clips";
+const WINDOW_PICKER: &str = "window_picker";
 
 fn settings_window() -> Window {
     Window::named("settings")
@@ -129,6 +132,94 @@ impl GameForm {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickTarget {
+    AddNew,
+    UpdateSelected,
+}
+
+struct WindowEntry {
+    window: OpenWindow,
+    thumbnail: Option<Bitmap>,
+    icon: Option<Bitmap>,
+}
+
+struct WindowPicker {
+    open: bool,
+    target: PickTarget,
+    loading: bool,
+    generation: u64,
+    filter: String,
+    entries: Vec<WindowEntry>,
+    rx: Option<Receiver<(u64, Vec<OpenWindow>)>>,
+}
+
+impl Default for WindowPicker {
+    fn default() -> Self {
+        Self {
+            open: false,
+            target: PickTarget::AddNew,
+            loading: false,
+            generation: 0,
+            filter: String::new(),
+            entries: Vec::new(),
+            rx: None,
+        }
+    }
+}
+
+impl WindowPicker {
+    fn open(&mut self, target: PickTarget) {
+        self.open = true;
+        self.target = target;
+        self.filter.clear();
+        self.refresh();
+    }
+
+    fn refresh(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        let gen = self.generation;
+        self.loading = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rx = Some(rx);
+        let spawned = std::thread::Builder::new()
+            .name("window-scan".into())
+            .spawn(move || {
+                let list = detect::list_open_windows();
+                let _ = tx.send((gen, list));
+                wake();
+            });
+        if spawned.is_err() {
+            self.loading = false;
+            self.rx = None;
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        if let Ok((gen, windows)) = rx.try_recv() {
+            if gen == self.generation {
+                self.entries = windows
+                    .into_iter()
+                    .map(|window| {
+                        let thumbnail = rgba_to_bitmap(window.thumbnail.as_ref());
+                        let icon = rgba_to_bitmap(window.icon.as_ref());
+                        WindowEntry {
+                            window,
+                            thumbnail,
+                            icon,
+                        }
+                    })
+                    .collect();
+                self.loading = false;
+                self.rx = None;
+            }
+        }
+    }
+}
+
 struct Editor {
     draft: Draft,
     baseline_settings: Settings,
@@ -137,6 +228,7 @@ struct Editor {
     page: Page,
     selected: usize,
     form: GameForm,
+    picker: WindowPicker,
     status: String,
     error: String,
     font_ok: bool,
@@ -219,6 +311,78 @@ fn game_label(game: &Game) -> String {
     } else {
         name.to_string()
     }
+}
+
+fn rgba_to_bitmap(img: Option<&RgbaImage>) -> Option<Bitmap> {
+    img.and_then(|i| Bitmap::from_rgba(i.width, i.height, i.rgba.clone()))
+}
+
+fn strip_exe_suffix(exe: &str) -> &str {
+    let trimmed = exe.trim();
+    if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    }
+}
+
+fn suggest_game_id(exe: &str, games: &[Game], ignore_index: Option<usize>) -> String {
+    let stem = strip_exe_suffix(exe);
+    let mut slug = String::new();
+    let mut prev_sep = false;
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !slug.is_empty() && !prev_sep {
+            slug.push('_');
+            prev_sep = true;
+        }
+    }
+    let base = slug.trim_matches('_');
+    let base = if base.is_empty() { "game" } else { base };
+    let taken = |candidate: &str| {
+        games
+            .iter()
+            .enumerate()
+            .any(|(i, g)| Some(i) != ignore_index && g.id.trim().eq_ignore_ascii_case(candidate))
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    let mut n = 2;
+    loop {
+        let candidate = format!("{base}{n}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn suggest_game_name(title: &str, exe: &str) -> String {
+    let cleaned = title.trim();
+    if !cleaned.is_empty() {
+        let mut out = String::new();
+        for ch in cleaned.chars().take(80) {
+            out.push(ch);
+        }
+        return out.trim().to_string();
+    }
+    let stem = strip_exe_suffix(exe);
+    if stem.is_empty() {
+        "新遊戲".into()
+    } else {
+        stem.to_string()
+    }
+}
+
+fn is_placeholder_id(id: &str) -> bool {
+    let id = id.trim();
+    id == "game"
+        || id
+            .strip_prefix("game")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn unique_game_id(games: &[Game]) -> String {
@@ -317,6 +481,7 @@ impl Editor {
             page: Page::Video,
             selected: 0,
             form,
+            picker: WindowPicker::default(),
             status: String::new(),
             error: String::new(),
             font_ok,
@@ -567,11 +732,286 @@ impl Editor {
         });
     }
 
+    fn apply_picked_window(&mut self, window: &OpenWindow, target: PickTarget) {
+        self.error.clear();
+        match target {
+            PickTarget::AddNew => {
+                if let Some(existing) = self.draft.games.iter().position(|g| {
+                    g.exe
+                        .iter()
+                        .any(|e| e.trim().eq_ignore_ascii_case(&window.exe))
+                }) {
+                    self.selected = existing;
+                    self.show_selected();
+                    self.status = format!(
+                        "「{}」（{}）已在清單中，已切換至該項目。",
+                        self.draft.games[existing].name, window.exe
+                    );
+                    return;
+                }
+                let id = suggest_game_id(&window.exe, &self.draft.games, None);
+                let name = suggest_game_name(&window.title, &window.exe);
+                self.draft.games.push(Game {
+                    id,
+                    name: name.clone(),
+                    exe: vec![window.exe.clone()],
+                    enabled: true,
+                    match_record: MatchRule::starter(),
+                });
+                self.selected = self.draft.games.len() - 1;
+                self.show_selected();
+                self.status = format!(
+                    "已從視窗加入「{name}」（{}），按「儲存」後套用。",
+                    window.exe
+                );
+            }
+            PickTarget::UpdateSelected => {
+                let Some(current) = self.draft.games.get(self.selected) else {
+                    return;
+                };
+                let replace_id = is_placeholder_id(&current.id);
+                let suggested_id =
+                    suggest_game_id(&window.exe, &self.draft.games, Some(self.selected));
+                let suggested_name = suggest_game_name(&window.title, &window.exe);
+                let game = &mut self.draft.games[self.selected];
+                if replace_id {
+                    game.id = suggested_id;
+                }
+                game.name = suggested_name.clone();
+                game.exe = vec![window.exe.clone()];
+                self.show_selected();
+                self.status = format!(
+                    "已套用視窗「{suggested_name}」（{}），按「儲存」後套用。",
+                    window.exe
+                );
+            }
+        }
+    }
+
+    fn draw_window_picker(&mut self, ui: &mut Ui<'_>) {
+        if self.picker.open && !ui.is_dialog_open(WINDOW_PICKER) {
+            ui.open_dialog(WINDOW_PICKER);
+        }
+        let desc = match self.picker.target {
+            PickTarget::AddNew => {
+                "像 Discord 畫面分享一樣，點選下方開啟中的應用程式即可自動填入名稱與執行檔並加入清單。"
+            }
+            PickTarget::UpdateSelected => {
+                "點選下方開啟中的應用程式，將其視窗名稱與執行檔套用至目前選取的遊戲。"
+            }
+        };
+        let mut picked: Option<OpenWindow> = None;
+        let mut refresh_clicked = false;
+        let mut close_clicked = false;
+
+        ui.sheet(WINDOW_PICKER)
+            .title("選擇開啟中的視窗")
+            .description(desc)
+            .size(720)
+            .children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text_input(&mut self.picker.filter)
+                        .icon(IconName::Search)
+                        .placeholder("搜尋視窗標題或 .exe 名稱…")
+                        .w_fill();
+                    if ui
+                        .button("重新整理")
+                        .outline()
+                        .icon(IconName::Refresh)
+                        .disabled(self.picker.loading)
+                        .clicked()
+                    {
+                        refresh_clicked = true;
+                    }
+                });
+
+                let query = self.picker.filter.trim().to_lowercase();
+                let mut shown_count = 0usize;
+
+                ui.scroll().w_fill().fill().children(|ui| {
+                    if self.picker.loading && self.picker.entries.is_empty() {
+                        ui.grid_cols(3).gap(12).children(|ui| {
+                            for _ in 0..6 {
+                                ui.card().p(8).gap(8).children(|ui| {
+                                    ui.skeleton().w_fill().h(112).rounded_md();
+                                    ui.skeleton().w(140);
+                                    ui.skeleton().w(100);
+                                });
+                            }
+                        });
+                        return;
+                    }
+
+                    let indices: Vec<usize> = self
+                        .picker
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| {
+                            query.is_empty()
+                                || entry.window.title.to_lowercase().contains(&query)
+                                || entry.window.exe.to_lowercase().contains(&query)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    shown_count = indices.len();
+
+                    if indices.is_empty() {
+                        ui.card()
+                            .w_fill()
+                            .p(24)
+                            .gap(8)
+                            .items_center()
+                            .children(|ui| {
+                                let muted = ui.theme().muted_foreground;
+                                ui.icon(IconName::Monitor).size(32).text_color(muted);
+                                ui.text(if query.is_empty() {
+                                    "找不到開啟中的應用程式視窗"
+                                } else {
+                                    "沒有符合搜尋條件的視窗"
+                                })
+                                .font_medium();
+                                ui.text("請先開啟想錄製的遊戲或程式，再按「重新整理」。")
+                                    .muted()
+                                    .text_sm();
+                            });
+                        return;
+                    }
+
+                    ui.grid_cols(3).gap(12).children(|ui| {
+                        for idx in indices {
+                            let entry = &self.picker.entries[idx];
+                            let already_added = self.draft.games.iter().any(|g| {
+                                g.exe
+                                    .iter()
+                                    .any(|e| e.trim().eq_ignore_ascii_case(&entry.window.exe))
+                            });
+                            let t = ui.theme();
+                            let border = if already_added {
+                                t.accent.alpha(0.55)
+                            } else {
+                                t.border
+                            };
+                            let card = ui
+                                .column()
+                                .w_fill()
+                                .p(8)
+                                .gap(8)
+                                .bg(t.surface)
+                                .border(1, border)
+                                .rounded_lg()
+                                .hover(|s| s.border(1, t.accent).bg(t.muted.alpha(0.35)))
+                                .active(|s| s.bg(t.muted));
+                            let (_, resp) = card.children_with_response(|ui| {
+                                ui.stack()
+                                    .w_fill()
+                                    .h(112)
+                                    .rounded_md()
+                                    .bg(t.muted)
+                                    .overflow_hidden()
+                                    .children(|ui| {
+                                        ui.column().fill().center().children(|ui| {
+                                            if let Some(thumb) = &entry.thumbnail {
+                                                let (bw, bh) = thumb.size();
+                                                let (dw, dh) = detect::fit_size(bw, bh, 196, 112);
+                                                ui.image(thumb).size(dw as f32, dh as f32);
+                                            } else if let Some(icon) = &entry.icon {
+                                                ui.image(icon).size(40, 40);
+                                            } else {
+                                                ui.icon(IconName::Monitor)
+                                                    .size(32)
+                                                    .text_color(t.muted_foreground);
+                                            }
+                                        });
+                                        if already_added {
+                                            ui.row().p(6).self_start().justify_self_end().children(
+                                                |ui| {
+                                                    ui.badge("已加入").primary();
+                                                },
+                                            );
+                                        } else if entry.window.minimized {
+                                            ui.row().p(6).self_start().justify_self_end().children(
+                                                |ui| {
+                                                    ui.badge("最小化");
+                                                },
+                                            );
+                                        }
+                                    });
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    if let Some(icon) = &entry.icon {
+                                        ui.image(icon).size(20, 20);
+                                    } else {
+                                        ui.icon(IconName::Monitor)
+                                            .size(18)
+                                            .text_color(t.muted_foreground);
+                                    }
+                                    ui.column()
+                                        .w_fill()
+                                        .gap(2)
+                                        .overflow_hidden()
+                                        .children(|ui| {
+                                            ui.text(&entry.window.title).font_medium().truncate();
+                                            let meta = if entry.window.minimized {
+                                                format!("{} · 最小化", entry.window.exe)
+                                            } else if entry.window.width > 0
+                                                && entry.window.height > 0
+                                            {
+                                                format!(
+                                                    "{} · {}×{}",
+                                                    entry.window.exe,
+                                                    entry.window.width,
+                                                    entry.window.height
+                                                )
+                                            } else {
+                                                entry.window.exe.clone()
+                                            };
+                                            ui.text(meta).text_sm().muted().truncate();
+                                        });
+                                });
+                            });
+                            if resp.hovered() {
+                                ui.set_cursor(CursorIcon::Pointer);
+                            }
+                            if resp.clicked() {
+                                picked = Some(entry.window.clone());
+                            }
+                        }
+                    });
+                });
+
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    let hint = if self.picker.loading {
+                        "正在掃描開啟中的視窗…".to_string()
+                    } else {
+                        format!("共 {shown_count} 個視窗")
+                    };
+                    ui.text(hint).muted().text_sm();
+                    ui.spacer();
+                    if ui.button("關閉").outline().clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+
+        if refresh_clicked {
+            self.picker.refresh();
+        }
+        if let Some(window) = picked {
+            let target = self.picker.target;
+            self.apply_picked_window(&window, target);
+            self.picker.open = false;
+            ui.close_dialog(WINDOW_PICKER);
+        } else if ui.dialog_dismissed(WINDOW_PICKER) || close_clicked {
+            self.picker.open = false;
+            ui.close_dialog(WINDOW_PICKER);
+        }
+    }
+
     fn page_games(&mut self, ui: &mut Ui<'_>) {
         page_title(
             ui,
             "遊戲與整場錄影",
-            "偵測時依清單順序取第一個正在執行且已啟用的遊戲；每個遊戲都可獨立開啟整場對局錄影與辨識規則。",
+            "點「選擇視窗新增」即可直接挑選開啟中的遊戲視窗（免手打 id / 名稱 / exe）；偵測時依清單順序取第一個執行中的項目。",
         );
         if self.draft.games_locked {
             ui.alert("目前以 --exe 測試模式執行，遊戲清單由命令列決定，此頁僅供檢視。")
@@ -580,25 +1020,38 @@ impl Editor {
         let locked = self.draft.games_locked;
         ui.row().gap(16).w_fill().items_start().children(|ui| {
             ui.card().w(210).children(|ui| {
-                ui.row().gap(8).disabled(locked).children(|ui| {
-                    if ui.button("新增").clicked() && self.commit_form() {
-                        let id = unique_game_id(&self.draft.games);
-                        self.draft.games.push(Game {
-                            id,
-                            name: "新遊戲".into(),
-                            exe: vec!["game.exe".into()],
-                            enabled: true,
-                            match_record: MatchRule::starter(),
-                        });
+                ui.column().w_fill().gap(8).disabled(locked).children(|ui| {
+                    if ui
+                        .button("選擇視窗新增")
+                        .primary()
+                        .icon(IconName::Monitor)
+                        .w_fill()
+                        .clicked()
+                        && self.commit_form()
+                    {
                         self.error.clear();
-                        self.selected = self.draft.games.len() - 1;
-                        self.show_selected();
+                        self.picker.open(PickTarget::AddNew);
                     }
-                    if ui.button("刪除").outline().clicked() && !self.draft.games.is_empty() {
-                        self.draft.games.remove(self.selected);
-                        self.error.clear();
-                        self.show_selected();
-                    }
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        if ui.button("手動新增").outline().clicked() && self.commit_form() {
+                            let id = unique_game_id(&self.draft.games);
+                            self.draft.games.push(Game {
+                                id,
+                                name: "新遊戲".into(),
+                                exe: vec!["game.exe".into()],
+                                enabled: true,
+                                match_record: MatchRule::starter(),
+                            });
+                            self.error.clear();
+                            self.selected = self.draft.games.len() - 1;
+                            self.show_selected();
+                        }
+                        if ui.button("刪除").outline().clicked() && !self.draft.games.is_empty() {
+                            self.draft.games.remove(self.selected);
+                            self.error.clear();
+                            self.show_selected();
+                        }
+                    });
                 });
                 ui.sidebar_label("清單");
                 if locked {
@@ -656,9 +1109,23 @@ impl Editor {
                 }
 
                 ui.card().children(|ui| {
-                    {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
                         let game = &mut self.draft.games[self.selected];
                         ui.switch(&mut game.enabled, "啟用這個遊戲");
+                        ui.spacer();
+                        if ui
+                            .button("從開啟的視窗選擇…")
+                            .outline()
+                            .icon(IconName::Monitor)
+                            .clicked()
+                            && self.commit_form()
+                        {
+                            self.error.clear();
+                            self.picker.open(PickTarget::UpdateSelected);
+                        }
+                    });
+                    {
+                        let game = &mut self.draft.games[self.selected];
                         ui.field("id").description("用於片段檔名。").children(|ui| {
                             ui.text_input(&mut game.id);
                         });
@@ -790,9 +1257,11 @@ impl Editor {
     }
 
     fn draw(&mut self, ui: &mut Ui<'_>) {
+        self.picker.poll();
         if std::mem::take(&mut self.hide_after_frame) {
             ui.hide_window();
         }
+        self.draw_window_picker(ui);
         if self.confirm_close && !ui.is_dialog_open(UNSAVED) {
             ui.open_dialog(UNSAVED);
         }
@@ -1000,5 +1469,39 @@ mod tests {
 
         game.match_record.enabled = true;
         assert!(game_label(&game).contains("整場"));
+    }
+
+    #[test]
+    fn suggests_clean_unique_ids_and_names_from_windows() {
+        let mut games = games::parse(games::DEFAULT).unwrap();
+        assert_eq!(
+            suggest_game_id("VALORANT-Win64-Shipping.exe", &games, None),
+            "valorant-win64-shipping"
+        );
+        assert_eq!(
+            suggest_game_id("League of Legends.exe", &games, None),
+            "league_of_legends"
+        );
+        assert_eq!(suggest_game_id("apex.exe", &games, None), "apex2");
+        assert_eq!(suggest_game_id("apex.exe", &games, Some(0)), "apex");
+        assert_eq!(suggest_game_id("中文遊戲.exe", &games, None), "game");
+
+        games.push(Game {
+            id: "game".into(),
+            name: "G".into(),
+            exe: vec!["g.exe".into()],
+            enabled: true,
+            match_record: MatchRule::default(),
+        });
+        assert_eq!(suggest_game_id("中文遊戲.exe", &games, None), "game2");
+
+        assert_eq!(
+            suggest_game_name("  Apex Legends  ", "r5apex_dx12.exe"),
+            "Apex Legends"
+        );
+        assert_eq!(suggest_game_name("   ", "cs2.exe"), "cs2");
+        assert!(is_placeholder_id("game"));
+        assert!(is_placeholder_id("game2"));
+        assert!(!is_placeholder_id("apex"));
     }
 }
