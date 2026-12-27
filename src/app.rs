@@ -139,6 +139,7 @@ impl App {
                 name: exe.clone(),
                 exe: vec![exe.clone()],
                 enabled: true,
+                match_record: Default::default(),
             }],
             None => {
                 let (g, warn) = games::load(&self.opts.games_path);
@@ -365,25 +366,51 @@ impl App {
         for w in &warns {
             log(w);
         }
-        let restart_apex = self.session.as_ref().is_some_and(|sess| sess.id == "apex")
-            && (self.settings.apex_full_match != s.apex_full_match
-                || self.settings.apex_max_minutes != s.apex_max_minutes
-                || self.settings.clips_dir != s.clips_dir);
+        let cfg_changed = self.settings.cfg != s.cfg;
+        let clips_changed = self.settings.clips_dir != s.clips_dir;
+        let new_games = self.load_games();
+        let (match_changed, match_disabled) = match &self.session {
+            Some(sess) => {
+                let old_rule = self
+                    .games
+                    .iter()
+                    .find(|g| g.id == sess.id)
+                    .map(|g| &g.match_record);
+                let new_rule = new_games
+                    .iter()
+                    .find(|g| g.id == sess.id)
+                    .map(|g| &g.match_record);
+                let enabled_any =
+                    old_rule.is_some_and(|r| r.enabled) || new_rule.is_some_and(|r| r.enabled);
+                let changed = old_rule != new_rule || (enabled_any && clips_changed);
+                let disabled = new_rule.is_none_or(|r| !r.enabled);
+                (changed, disabled)
+            }
+            None => (false, false),
+        };
+        let in_match = self
+            .session
+            .as_ref()
+            .is_some_and(|sess| sess.match_recording());
         self.settings = s;
         apply_priority(self.settings.below_normal);
         self.register_hotkeys();
-        self.games = self.load_games();
+        self.games = new_games;
         self.fails = 0;
-        if restart_apex {
+        if (!in_match && (cfg_changed || match_changed)) || (in_match && match_disabled) {
             if let Some(sess) = self.session.take() {
-                log("Apex match settings changed, restarting recording");
+                log("recording settings changed, restarting session");
                 sess.stop();
                 self.candidate = None;
                 self.cooldown_until = Instant::now();
                 self.set_timer(1000);
             }
+            log("settings reloaded and applied.");
+        } else if (cfg_changed || match_changed) && in_match {
+            log("settings reloaded. Full-match recording in progress; changes apply when the next recording starts.");
+        } else {
+            log("settings reloaded.");
         }
-        log("settings reloaded. Video and audio changes apply when the next recording starts.");
         let msg = if warns.is_empty() {
             "設定已重新載入".to_string()
         } else {
@@ -573,11 +600,12 @@ impl App {
             return Flow::Continue;
         }
 
-        let (target, id, name, pid) = if self.opts.monitor {
+        let (target, id, name, pid, match_rule) = if self.opts.monitor {
             (
                 Target::PrimaryMonitor,
                 "monitor".to_string(),
                 "primary monitor".to_string(),
+                None,
                 None,
             )
         } else {
@@ -594,16 +622,18 @@ impl App {
                 ));
                 return Flow::Continue;
             }
+            let g = &self.games[f.game];
             (
                 Target::Window(f.hwnd),
-                self.games[f.game].id.clone(),
-                self.games[f.game].name.clone(),
+                g.id.clone(),
+                g.name.clone(),
                 Some(f.pid),
+                g.match_record.enabled.then(|| g.match_record.clone()),
             )
         };
-        let full = (id == "apex" && self.settings.apex_full_match).then(|| FullMatch {
+        let full = match_rule.map(|rule| FullMatch {
             clips_dir: self.settings.clips_dir.clone(),
-            max_minutes: self.settings.apex_max_minutes,
+            rule,
             notify: self.notifier(),
         });
         match Session::start(&self.settings.cfg, target, &id, &name, pid, full) {
@@ -615,7 +645,7 @@ impl App {
                 self.session = Some(s);
                 self.auto_saved = false;
                 self.key_down = [false; 2];
-                self.set_timer(50);
+                self.set_timer(100);
             }
             Err(e) => {
                 self.fails += 1;

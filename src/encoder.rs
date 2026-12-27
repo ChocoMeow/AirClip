@@ -206,7 +206,7 @@ fn run_inner(a: EncoderArgs) -> Result<()> {
         mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
 
         let codec: ICodecAPI = mft.cast()?;
-        let settings: [(&str, GUID, VARIANT); 5] = [
+        let settings: [(&str, GUID, VARIANT); 6] = [
             (
                 "CBR",
                 CODECAPI_AVEncCommonRateControlMode,
@@ -222,6 +222,12 @@ fn run_inner(a: EncoderArgs) -> Result<()> {
                 CODECAPI_AVLowLatencyMode,
                 VARIANT::from(true),
             ),
+            // 0 = maximum speed / minimal 3D-shader AQ/lookahead overhead on older GPUs (e.g. Pascal).
+            (
+                "fastest",
+                CODECAPI_AVEncCommonQualityVsSpeed,
+                VARIANT::from(0u32),
+            ),
             ("1 s GOP", CODECAPI_AVEncMPVGOPSize, VARIANT::from(p.fps)),
             (
                 "no B-frames",
@@ -230,9 +236,14 @@ fn run_inner(a: EncoderArgs) -> Result<()> {
             ),
         ];
         let mut note = String::new();
+        let mut bframes_failed = false;
         for (label, key, value) in &settings {
             if codec.SetValue(key, value).is_err() {
-                note += &format!(" [{label} rejected]");
+                if *label == "no B-frames" {
+                    bframes_failed = true;
+                } else {
+                    note += &format!(" [{label} rejected]");
+                }
             }
         }
 
@@ -240,7 +251,33 @@ fn run_inner(a: EncoderArgs) -> Result<()> {
         out_type.SetUINT32(&MF_MT_AVG_BITRATE, p.bitrate)?;
         out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
         mft.SetOutputType(0, &out_type, 0)?;
+        if bframes_failed
+            && codec
+                .SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32))
+                .is_err()
+        {
+            note += " [no B-frames rejected]";
+        }
         mft.SetInputType(0, &video_type(MFVideoFormat_NV12, &p)?, 0)?;
+
+        // Cache output stream sample ownership once (refreshed on stream change) to avoid
+        // querying GetOutputStreamInfo and allocating COM buffers on every encoded frame.
+        let make_out_sample = |mft: &IMFTransform| -> Result<Option<(IMFSample, IMFMediaBuffer)>> {
+            let info = mft.GetOutputStreamInfo(0)?;
+            let provides = info.dwFlags
+                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32
+                != 0;
+            if provides {
+                Ok(None)
+            } else {
+                let buf = MFCreateMemoryBuffer(info.cbSize.max(65536))?;
+                let s = MFCreateSample()?;
+                s.AddBuffer(&buf)?;
+                Ok(Some((s, buf)))
+            }
+        };
+        let mut out_holder = make_out_sample(&mft)?;
 
         // One reusable sample per slot, each wrapping its texture, so no COM allocation per frame.
         let mut samples: Vec<IMFSample> = Vec::new();
@@ -285,18 +322,11 @@ fn run_inner(a: EncoderArgs) -> Result<()> {
                 if kind == METransformNeedInput.0 {
                     credits += 1;
                 } else if kind == METransformHaveOutput.0 {
-                    let info = mft.GetOutputStreamInfo(0)?;
-                    let provides = info.dwFlags
-                        & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
-                            | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
-                            as u32
-                        != 0;
-                    let own = if provides {
-                        None
+                    let own = if let Some((s, buf)) = &out_holder {
+                        buf.SetCurrentLength(0)?;
+                        Some(s.clone())
                     } else {
-                        let s = MFCreateSample()?;
-                        s.AddBuffer(&MFCreateMemoryBuffer(info.cbSize)?)?;
-                        Some(s)
+                        None
                     };
                     let mut out = [MFT_OUTPUT_DATA_BUFFER {
                         pSample: ManuallyDrop::new(own),
@@ -365,6 +395,7 @@ fn run_inner(a: EncoderArgs) -> Result<()> {
                         }
                         Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                             mft.SetOutputType(0, &mft.GetOutputAvailableType(0, 0)?, 0)?;
+                            out_holder = make_out_sample(&mft)?;
                             *a.shared.media_type.lock().map_err(|_| Error::empty())? =
                                 mft.GetOutputCurrentType(0).ok().map(Sendable);
                         }

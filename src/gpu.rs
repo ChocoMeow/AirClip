@@ -1,10 +1,13 @@
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::{HMODULE, LUID, POINT};
+use windows::Win32::Foundation::{HMODULE, HWND, LUID, POINT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{
+    MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
+};
 
 /// Marks a COM object as safe to move between threads. Only used for objects documented as free-threaded
 /// (D3D11 device with multithread protection on, textures, Media Foundation attribute stores).
@@ -28,15 +31,18 @@ pub struct Gpu {
     pub context: ID3D11DeviceContext,
 }
 
-/// Device on the adapter that drives the primary monitor (the right one on hybrid laptops).
+/// Device on the adapter that drives the target monitor (the right one on hybrid laptops).
 // SAFETY: the device has multithread protection enabled; the immediate context is only used by the capture thread.
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
-pub fn primary(gpu_priority: Option<i32>) -> Result<Gpu> {
+pub fn for_window(hwnd: Option<isize>, gpu_priority: i32) -> Result<Gpu> {
     // SAFETY: all pointers are valid locals; enumeration stops at the first error.
     unsafe {
-        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        let monitor = match hwnd {
+            Some(h) => MonitorFromWindow(HWND(h as *mut _), MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+        };
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         for adapter in (0..).map_while(|i| factory.EnumAdapters1(i).ok()) {
             for output in (0..).map_while(|i| adapter.EnumOutputs(i).ok()) {
@@ -62,9 +68,15 @@ pub fn primary(gpu_priority: Option<i32>) -> Result<Gpu> {
                 let _ = device
                     .cast::<ID3D11Multithread>()?
                     .SetMultithreadProtected(true);
-                // -7..7. Missing config yields to the game; 0 keeps the Windows default.
-                let p = gpu_priority.unwrap_or(-3).clamp(-7, 7);
-                let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(p);
+                // -7..=7, default 0 (Windows normal GPU scheduling priority).
+                let p = gpu_priority.clamp(-7, 7);
+                let dxgi: IDXGIDevice = device.cast()?;
+                if p != 0 {
+                    let _ = dxgi.SetGPUThreadPriority(p);
+                }
+                if let Ok(dxgi1) = dxgi.cast::<IDXGIDevice1>() {
+                    let _ = dxgi1.SetMaximumFrameLatency(1);
+                }
                 return Ok(Gpu {
                     name: String::from_utf16_lossy(&info.Description)
                         .trim_end_matches('\0')

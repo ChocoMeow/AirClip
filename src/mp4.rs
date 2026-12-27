@@ -11,6 +11,29 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
 };
 
+fn rename_part(part: &Path, final_path: &Path) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..12 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if final_path.exists() {
+            let _ = std::fs::remove_file(final_path);
+        }
+        match std::fs::rename(part, final_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(Error::new(
+        E_FAIL,
+        format!(
+            "rename failed: {}",
+            last_err.map_or_else(|| "unknown".into(), |e| e.to_string())
+        ),
+    ))
+}
+
 fn sample_of(p: &Packet, time: i64) -> Result<IMFSample> {
     // SAFETY: the memory buffer is allocated with the packet's size and filled before use.
     unsafe {
@@ -105,14 +128,13 @@ pub fn write(
         }
         writer.Finalize()?;
     }
-    std::fs::rename(&part, final_path)
-        .map_err(|e| Error::new(E_FAIL, format!("rename failed: {e}")))?;
+    rename_part(&part, final_path)?;
     Ok(())
 }
 
 /// Incremental MP4 writer. Packets are written as they arrive; RAM only holds a short reorder window.
 pub struct Stream {
-    writer: IMFSinkWriter,
+    writer: Option<IMFSinkWriter>,
     vs: u32,
     astream: Option<u32>,
     part: PathBuf,
@@ -122,6 +144,8 @@ pub struct Stream {
     started: bool,
     base: i64,
     last_video_end: i64,
+    last_v_ts: Option<i64>,
+    last_a_ts: Option<i64>,
     wrote_video: u64,
     wrote_audio: u64,
 }
@@ -161,7 +185,7 @@ impl Stream {
             };
             writer.BeginWriting()?;
             Ok(Self {
-                writer,
+                writer: Some(writer),
                 vs,
                 astream,
                 part,
@@ -171,6 +195,8 @@ impl Stream {
                 started: false,
                 base: 0,
                 last_video_end: 0,
+                last_v_ts: None,
+                last_a_ts: None,
                 wrote_video: 0,
                 wrote_audio: 0,
             })
@@ -232,27 +258,42 @@ impl Stream {
     }
 
     fn write_video(&mut self, p: &Packet) -> Result<()> {
+        let Some(writer) = self.writer.as_ref() else {
+            return Err(Error::new(E_FAIL, "writer closed"));
+        };
+        let mut rel = (p.pts - self.base).max(0);
+        if let Some(prev) = self.last_v_ts {
+            if rel <= prev {
+                rel = prev + 1;
+            }
+        }
         // SAFETY: writer is live until finish/abort.
         unsafe {
-            self.writer
-                .WriteSample(self.vs, &sample_of(p, p.pts - self.base)?)?;
+            writer.WriteSample(self.vs, &sample_of(p, rel)?)?;
         }
+        self.last_v_ts = Some(rel);
         self.wrote_video += 1;
         Ok(())
     }
 
     fn write_audio(&mut self, p: &Packet) -> Result<()> {
-        let Some(s) = self.astream else {
+        let (Some(writer), Some(s)) = (self.writer.as_ref(), self.astream) else {
             return Ok(());
         };
         if p.pts < self.base {
             return Ok(());
         }
+        let rel = p.pts - self.base;
+        if let Some(prev) = self.last_a_ts {
+            if rel <= prev {
+                return Ok(());
+            }
+        }
         // SAFETY: as above.
         unsafe {
-            self.writer
-                .WriteSample(s, &sample_of(p, p.pts - self.base)?)?;
+            writer.WriteSample(s, &sample_of(p, rel)?)?;
         }
+        self.last_a_ts = Some(rel);
         self.wrote_audio += 1;
         Ok(())
     }
@@ -263,17 +304,20 @@ impl Stream {
 
     pub fn finish(mut self) -> Result<PathBuf> {
         self.drain(true)?;
-        // SAFETY: Finalize closes the file.
-        unsafe {
-            self.writer.Finalize()?;
+        if let Some(writer) = self.writer.take() {
+            // SAFETY: Finalize writes the MP4 moov header; dropping `writer` immediately after
+            // releases Media Foundation's file handle before renaming `.mp4.part` -> `.mp4`.
+            unsafe {
+                writer.Finalize()?;
+            }
+            drop(writer);
         }
-        std::fs::rename(&self.part, &self.final_path)
-            .map_err(|e| Error::new(E_FAIL, format!("rename failed: {e}")))?;
+        rename_part(&self.part, &self.final_path)?;
         Ok(self.final_path)
     }
 
-    pub fn abort(self) {
-        drop(self.writer);
+    pub fn abort(mut self) {
+        drop(self.writer.take());
         let _ = std::fs::remove_file(&self.part);
     }
 }

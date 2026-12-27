@@ -1,4 +1,4 @@
-# AirClip game list. Open Settings from the tray menu, or add a [[game]] block. No recompiling needed.
+# AirClip game list. Open Settings from the tray menu to edit games and full-match detection rules.
 #   id      short name used in clip file names
 #   name    display name
 #   exe     process names to watch for (case-insensitive); the largest visible window of that process is recorded
@@ -8,3 +8,18 @@ id = "apex"
 name = "Apex Legends"
 exe = ["r5apex_dx12.exe", "r5apex.exe"]
 enabled = true
+
+[game.match_record]
+enabled = false
+mode = "screen"
+max_minutes = 40
+health_roi = [0.05, 0.9, 0.18, 0.95]
+hud_roi = [0.8, 0.88, 0.95, 0.95]
+lobby_rois = [[0.2, 0.0, 0.8, 0.12]]
+lobby_words = ["play", "遊玩", "游玩", "プレイ", "挑戰", "挑战", "通行證", "通行证", "商店", "模式選擇", "模式选择"]
+ignore_rois = [[0.0, 0.0, 0.45, 0.18]]
+ignore_words = ["firing range", "射擊訓練場", "射击训练场", "射撃訓練場", "訓練場", "训练场"]
+spectate_rois = [[0.2, 0.02, 0.8, 0.16], [0.15, 0.78, 0.85, 0.98]]
+spectate_words = ["spectating", "觀戰中", "观战中", "観戦中"]
+end_rois = [[0.15, 0.18, 0.85, 0.55], [0.55, 0.7, 0.98, 0.98]]
+end_words = ["squad eliminated", "champion", "match summary", "game over", "victory", "defeat", "小隊已全滅", "小队已全滅", "小隊全滅", "小队全灭", "小隊淘汰", "小队淘汰", "捍衛者", "捍卫者", "對戰總結", "对战总结", "遊戲結束", "游戏结束", "勝利", "胜利", "敗北", "败北", "你是巔峰冠軍", "你們是巔峰冠軍", "你们是巅峰冠军"]

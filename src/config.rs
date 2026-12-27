@@ -26,7 +26,7 @@ pub struct Config {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub buffer_secs: u32,
-    pub gpu_prio: Option<i32>,
+    pub gpu_prio: i32,
     pub audio: AudioCfg,
 }
 
@@ -40,9 +40,6 @@ pub struct Settings {
     pub beep: bool,
     pub notify: bool,
     pub below_normal: bool,
-    /// Apex Legends only: write a full-match MP4 when a match is detected.
-    pub apex_full_match: bool,
-    pub apex_max_minutes: u32,
 }
 
 impl Settings {
@@ -53,7 +50,7 @@ impl Settings {
                 fps: 60,
                 bitrate_kbps: 8000,
                 buffer_secs: 60,
-                gpu_prio: Some(-3),
+                gpu_prio: 0,
                 audio: AudioCfg {
                     game: true,
                     mic: true,
@@ -71,8 +68,6 @@ impl Settings {
             beep: true,
             notify: true,
             below_normal: true,
-            apex_full_match: false,
-            apex_max_minutes: 40,
         }
     }
 }
@@ -118,19 +113,11 @@ struct Behaviour {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Apex {
-    full_match: Option<bool>,
-    max_minutes: Option<u32>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
 struct File {
     video: Video,
     audio: Audio,
     hotkeys: Hotkeys,
     behaviour: Behaviour,
-    apex: Apex,
 }
 
 /// 9 -> "F9", 0 -> "".
@@ -192,7 +179,6 @@ fn toml_f32(v: f32) -> String {
 
 /// Commented config.toml text for the given settings.
 pub fn render(s: &Settings, base: &Path) -> String {
-    let gpu = s.cfg.gpu_prio.unwrap_or(-3);
     format!(
         "\
 # AirClip settings. Open Settings from the tray menu, or edit this file and choose Reload settings.
@@ -223,11 +209,7 @@ clips_dir = {clips}   # relative to this folder, or a full path such as \"D:\\\\
 beep_on_save = {beep}   # short beep when a clip is written (the reliable signal while a game is fullscreen)
 notify_on_save = {notify} # tray balloon with the file name (Windows hides it while a game is fullscreen)
 below_normal_priority = {below}  # lets the game win any CPU contention
-gpu_priority = {gpu}      # -7 to 7. Default -3 lets the game keep the GPU; 0 uses the Windows default
-
-[apex]
-full_match = {full}    # Apex only: when a match starts, write the whole match to clips (about 60 MB per minute)
-max_minutes = {mins}      # stop and save if the end screen is missed. 5-180
+gpu_priority = {gpu}      # -7 to 7. Default 0 (Windows default); negative lets the game win GPU contention
 ",
         height = s.cfg.height,
         fps = s.cfg.fps,
@@ -247,9 +229,7 @@ max_minutes = {mins}      # stop and save if the end screen is missed. 5-180
         beep = s.beep,
         notify = s.notify,
         below = s.below_normal,
-        gpu = gpu,
-        full = s.apex_full_match,
-        mins = s.apex_max_minutes,
+        gpu = s.cfg.gpu_prio,
     )
 }
 
@@ -402,15 +382,14 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
         "-300 to 300",
         &mut warn,
     );
-    if let Some(g) = f.behaviour.gpu_priority {
-        if (-7..=7).contains(&g) {
-            c.gpu_prio = Some(g);
-        } else {
-            warn.push(format!(
-                "config.toml: gpu_priority = {g} is not valid (-7 to 7); using -3 so the game keeps the GPU"
-            ));
-        }
-    }
+    take(
+        &mut c.gpu_prio,
+        f.behaviour.gpu_priority,
+        "gpu_priority",
+        |v| (-7..=7).contains(&v),
+        "-7 to 7",
+        &mut warn,
+    );
     for (name, text, target, allow_empty) in [
         ("save", f.hotkeys.save, &mut s.save_key, false),
         ("quit", f.hotkeys.quit, &mut s.quit_key, true),
@@ -460,22 +439,6 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
     if let Some(d) = f.behaviour.clips_dir {
         s.clips_dir = resolve_clips_dir(&d, base);
     }
-    take(
-        &mut s.apex_full_match,
-        f.apex.full_match,
-        "full_match",
-        |_| true,
-        "",
-        &mut warn,
-    );
-    take(
-        &mut s.apex_max_minutes,
-        f.apex.max_minutes,
-        "max_minutes",
-        |v| (5..=180).contains(&v),
-        "5-180",
-        &mut warn,
-    );
     (s, warn)
 }
 
@@ -507,7 +470,7 @@ pub fn check(s: &Settings) -> Option<String> {
     if !(-300..=300).contains(&c.audio.offset_ms) {
         return bad("audio offset", "-300 to 300 ms");
     }
-    if c.gpu_prio.is_some_and(|g| !(-7..=7).contains(&g)) {
+    if !(-7..=7).contains(&c.gpu_prio) {
         return bad("gpu priority", "-7 to 7");
     }
     if !(1..=12).contains(&s.save_key)
@@ -515,9 +478,6 @@ pub fn check(s: &Settings) -> Option<String> {
         || (s.quit_key != 0 && s.quit_key == s.save_key)
     {
         return bad("hotkeys", "F1-F12 and different from each other");
-    }
-    if !(5..=180).contains(&s.apex_max_minutes) {
-        return bad("max_minutes", "5-180");
     }
     None
 }
@@ -565,11 +525,9 @@ mod tests {
         );
         assert_eq!(
             (s.save_key, s.quit_key, s.cfg.audio.kbps, s.cfg.gpu_prio),
-            (9, 0, 192, Some(-3))
+            (9, 0, 192, 0)
         );
         assert_eq!(s.clips_dir, base.join("clips"));
-        assert!(!s.apex_full_match);
-        assert_eq!(s.apex_max_minutes, 40);
         assert!(!s.cfg.audio.discord);
         assert_eq!(s.cfg.audio.discord_gain, 1.0);
     }
@@ -583,21 +541,6 @@ mod tests {
         assert!(w.is_empty(), "{w:?}");
         assert!(s.cfg.audio.discord);
         assert_eq!(s.cfg.audio.discord_gain, 1.5);
-    }
-
-    #[test]
-    fn apex_full_match_settings_parse_and_reject_bad_minutes() {
-        let (s, w) = parse(
-            "[apex]\nfull_match = true\nmax_minutes = 25\n",
-            Path::new("x"),
-        );
-        assert!(w.is_empty(), "{w:?}");
-        assert!(s.apex_full_match);
-        assert_eq!(s.apex_max_minutes, 25);
-        let (s, w) = parse("[apex]\nmax_minutes = 2\n", Path::new("x"));
-        assert!(!s.apex_full_match);
-        assert_eq!(s.apex_max_minutes, 40);
-        assert_eq!(w.len(), 1, "{w:?}");
     }
 
     #[test]
@@ -635,9 +578,15 @@ mod tests {
         assert_eq!(parse_key("f12"), Some(12));
         assert_eq!(parse_key(""), Some(0));
         assert_eq!(parse_key("F13"), None);
-        let (s, w) = parse("[hotkeys]\nsave = \"F8\"\nquit = \"F8\"\n[behaviour]\nclips_dir = \"D:\\\\Clips\"\ngpu_priority = -3\n", Path::new("C:\\app"));
-        assert_eq!((s.save_key, s.quit_key, s.cfg.gpu_prio), (8, 0, Some(-3)));
+        let (s, w) = parse("[hotkeys]\nsave = \"F8\"\nquit = \"F8\"\n[behaviour]\nclips_dir = \"D:\\\\Clips\"\ngpu_priority = 2\n", Path::new("C:\\app"));
+        assert_eq!((s.save_key, s.quit_key, s.cfg.gpu_prio), (8, 0, 2));
         assert_eq!(w.len(), 1);
+        let (neg, nw) = parse("[behaviour]\ngpu_priority = -7\n", Path::new("C:\\app"));
+        assert_eq!(neg.cfg.gpu_prio, -7);
+        assert!(nw.is_empty(), "{nw:?}");
+        let (bad_prio, bw) = parse("[behaviour]\ngpu_priority = -8\n", Path::new("C:\\app"));
+        assert_eq!(bad_prio.cfg.gpu_prio, 0);
+        assert_eq!(bw.len(), 1);
         // Drive-letter paths are only absolute on Windows, which is where this setting is used.
         #[cfg(windows)]
         assert_eq!(s.clips_dir, PathBuf::from("D:\\Clips"));
@@ -668,9 +617,7 @@ mod tests {
         s.save_key = 8;
         s.quit_key = 12;
         s.clips_dir = base.join("other");
-        s.cfg.gpu_prio = Some(-3);
-        s.apex_full_match = true;
-        s.apex_max_minutes = 25;
+        s.cfg.gpu_prio = -7;
         let text = render(&s, base);
         let (parsed, warn) = parse(&text, base);
         assert!(warn.is_empty(), "{warn:?}\n{text}");

@@ -1,5 +1,7 @@
-//! Game audio (process loopback by PID) and microphone, aligned on the QPC clock, mixed, AAC encoded.
-//! One thread polls both sources every 20 ms; WASAPI buffers 200 ms, so polling is safe and wakes rarely.
+//! Game audio (process loopback by PID), Discord, and microphone, aligned on the QPC clock, mixed, AAC encoded.
+//! One thread drains WASAPI every ~10 ms (driven by the first live source's event, with a 15 ms fallback)
+//! so Windows's small ~20-30 ms process-loopback buffer never overflows, while batching AAC encoding
+//! every ~42 ms at below-normal priority (never real-time MMCSS, so it cannot preempt the game or mouse).
 
 use crate::aac::Aac;
 use crate::encoder::Shared;
@@ -12,20 +14,20 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
-use windows::core::{implement, w, Error, IUnknown, Interface, Ref, Result, HRESULT};
+use windows::core::{implement, Error, IUnknown, Interface, Ref, Result, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
-};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 
 /// Output lags real time by this much so late packets still land in the right block (50 ms).
 const LAG: i64 = 2400;
+/// Encode AAC in 2-block (~42.7 ms) batches so software AAC runs ~23 times/s while WASAPI drains every 10 ms.
+const ENCODE_BATCH: i64 = BLOCK as i64 * 2;
 
 pub use crate::config::AudioCfg;
 
@@ -104,6 +106,7 @@ struct Source {
     capture: IAudioCaptureClient,
     event: HANDLE,
     queue: Queue,
+    scratch: Vec<[i16; 2]>,
     vol: f32,
     dead: bool,
 }
@@ -121,8 +124,8 @@ impl Source {
         };
         // SAFETY: format outlives the call; the event is closed in Drop.
         unsafe {
-            // The event flag is what the M0 probe verified for process loopback. We never wait on it:
-            // polling every 20 ms against a 200 ms buffer keeps the wake-up rate low.
+            // Process loopback ignores large hnsBufferDuration requests and keeps a small ~20-30 ms
+            // internal buffer, so the loop wakes on this event every ~10 ms to drain without gaps.
             let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -139,6 +142,7 @@ impl Source {
                 capture,
                 event,
                 queue: Queue::default(),
+                scratch: Vec::with_capacity(2048),
                 vol,
                 dead: false,
             })
@@ -171,10 +175,16 @@ impl Source {
                 if silent {
                     self.queue.push(mixer::idx_of(ts, t0), n, None);
                 } else {
-                    let mut pcm: Vec<[i16; 2]> = Vec::with_capacity(n);
-                    std::ptr::copy_nonoverlapping(data.cast::<[i16; 2]>(), pcm.as_mut_ptr(), n);
-                    pcm.set_len(n);
-                    self.queue.push(mixer::idx_of(ts, t0), n, Some(&pcm));
+                    self.scratch.clear();
+                    self.scratch.reserve(n);
+                    std::ptr::copy_nonoverlapping(
+                        data.cast::<[i16; 2]>(),
+                        self.scratch.as_mut_ptr(),
+                        n,
+                    );
+                    self.scratch.set_len(n);
+                    self.queue
+                        .push(mixer::idx_of(ts, t0), n, Some(&self.scratch));
                 }
                 // Frames added beyond the packet size are silence inserted for a hole; fewer means stale data was trimmed.
                 let added = self.queue.len() - before;
@@ -266,12 +276,11 @@ fn add_discord(sources: &mut Vec<Source>, cfg: &AudioCfg, start: bool) {
 }
 
 pub fn run(a: AudioArgs) -> Result<()> {
-    // SAFETY: joins the process MTA for this thread; MMCSS handle is reverted at the end.
-    let mmcss = unsafe {
+    // SAFETY: joins the process MTA for this thread. Intentionally stays at the process's
+    // below-normal priority instead of MMCSS real-time so software AAC encoding never preempts the game.
+    unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let mut task = 0;
-        AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task).ok()
-    };
+    }
 
     let mut sources: Vec<Source> = Vec::new();
     if a.cfg.game {
@@ -323,12 +332,23 @@ pub fn run(a: AudioArgs) -> Result<()> {
         }
     }
     let offset = a.cfg.offset_ms * 10_000;
-    let (mut out_idx, mut mixed, mut pcm) = (0i64, vec![0i32; BLOCK * 2], vec![0i16; BLOCK * 2]);
+    let (mut out_idx, mut mixed, mut pcm) = (
+        0i64,
+        vec![0i32; BLOCK * 2],
+        Vec::<i16>::with_capacity(BLOCK * 2 * 4),
+    );
     let mut last_discord_try = std::time::Instant::now();
     while !a.shutdown.load(Relaxed) {
-        std::thread::sleep(Duration::from_millis(20));
+        if let Some(ev) = sources.iter().find(|s| !s.dead).map(|s| s.event) {
+            // SAFETY: event handle belongs to a live Source owned by this thread.
+            unsafe {
+                WaitForSingleObject(ev, 15);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let now = qpc_now();
-        if last_discord_try.elapsed() >= Duration::from_secs(2) {
+        if last_discord_try.elapsed() >= Duration::from_secs(5) {
             last_discord_try = std::time::Instant::now();
             add_discord(&mut sources, &a.cfg, true);
         }
@@ -336,15 +356,21 @@ pub fn run(a: AudioArgs) -> Result<()> {
             s.drain(t0, now, &a.stats);
         }
         let ready_until = mixer::idx_of(now, t0) - LAG;
+        if out_idx + ENCODE_BATCH > ready_until {
+            continue;
+        }
+        let batch_start = out_idx;
+        pcm.clear();
         while out_idx + BLOCK as i64 <= ready_until {
             mixed.fill(0);
             for s in sources.iter_mut().filter(|s| !s.dead) {
                 s.queue.take(out_idx, BLOCK, s.vol, &mut mixed);
             }
-            for (o, m) in pcm.iter_mut().zip(&mixed) {
-                *o = mixer::clamp16(*m);
-            }
-            let pts = mixer::ts_of(out_idx, t0) + offset;
+            pcm.extend(mixed.iter().map(|&m| mixer::clamp16(m)));
+            out_idx += BLOCK as i64;
+        }
+        if !pcm.is_empty() {
+            let pts = mixer::ts_of(batch_start, t0) + offset;
             aac.encode(&pcm, pts, |p| {
                 a.stats.a_packets.fetch_add(1, Relaxed);
                 a.stats.a_bytes.fetch_add(p.data.len() as u64, Relaxed);
@@ -353,15 +379,8 @@ pub fn run(a: AudioArgs) -> Result<()> {
                     r.push(p);
                 }
             })?;
-            out_idx += BLOCK as i64;
         }
     }
     drop(sources);
-    if let Some(h) = mmcss {
-        // SAFETY: handle returned by AvSetMmThreadCharacteristicsW above.
-        unsafe {
-            let _ = AvRevertMmThreadCharacteristics(h);
-        }
-    }
     Ok(())
 }

@@ -1,26 +1,23 @@
 //! One recording session = one game window: capture thread + encoder thread + ring buffer.
 //! Created when a game appears, stopped (and everything released) when it goes away.
 
-use crate::apex::{Action, Detector, SampleFrame};
 use crate::audio::{self, AudioArgs};
 use crate::capture::{self, End};
 use crate::encoder::{self, MatchPkt, Params, Shared, Wake};
-use crate::gpu::{self, Sendable, Slots};
+use crate::gpu::{self, Slots};
+use crate::match_detect::{Action, Detector, MatchMode, MatchRule, SampleFrame};
 use crate::mp4::{self, Stream};
 use crate::ring::Ring;
 use crate::stats::Stats;
 use crate::util::{clip_path, clip_path_named, cpu_time, free_bytes, log, memory_mb};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{channel, sync_channel, Receiver};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::Result;
-use windows::Graphics::Capture::GraphicsCaptureItem;
-use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
-use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
 const POOL: usize = 3; // frames in flight between capture and encoder
 
@@ -35,10 +32,10 @@ pub enum Target {
     PrimaryMonitor,
 }
 
-/// Apex full-match recording, enabled only for game id `apex`.
+/// Per-game full-match recording configuration.
 pub struct FullMatch {
     pub clips_dir: PathBuf,
-    pub max_minutes: u32,
+    pub rule: MatchRule,
     pub notify: Notify,
 }
 
@@ -112,19 +109,12 @@ impl Session {
         audio_pid: Option<u32>,
         full: Option<FullMatch>,
     ) -> Result<Session> {
-        let gpu = Arc::new(gpu::primary(cfg.gpu_prio)?);
-
-        // SAFETY: the interop factory and item are used on this thread, then moved (agile) to the capture thread.
-        let item: GraphicsCaptureItem = unsafe {
-            let interop =
-                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-            match target {
-                Target::Window(h) => interop.CreateForWindow(HWND(h as *mut _))?,
-                Target::PrimaryMonitor => interop.CreateForMonitor(gpu.monitor)?,
-            }
+        let hwnd = match target {
+            Target::Window(h) => Some(h),
+            Target::PrimaryMonitor => None,
         };
-        let size = item.Size()?;
-        let (src_w, src_h) = (size.Width.max(2) as u32, size.Height.max(2) as u32);
+        let gpu = Arc::new(gpu::for_window(hwnd, cfg.gpu_prio)?);
+        let (src_w, src_h) = capture::source_size(hwnd, gpu.monitor)?;
         // Keep the source aspect ratio, never upscale, even dimensions for H.264.
         let out_h = cfg.height.min(src_h) & !1;
         let out_w = ((out_h as u64 * src_w as u64 / src_h as u64) as u32) & !1;
@@ -135,8 +125,12 @@ impl Session {
             bitrate: cfg.bitrate_kbps * 1000,
         };
         log(format!(
-            "[{label}] GPU {} | source {src_w}x{src_h} -> {out_w}x{out_h} @ {} fps | CBR {} kbps | buffer {} s",
-            gpu.name, cfg.fps, cfg.bitrate_kbps, cfg.buffer_secs
+            "[{label}] GPU {} | source {src_w}x{src_h} -> {out_w}x{out_h} @ {} fps | CBR {} kbps | buffer {} s | GPU priority {}",
+            gpu.name,
+            cfg.fps,
+            cfg.bitrate_kbps,
+            cfg.buffer_secs,
+            cfg.gpu_prio,
         ));
 
         let slots = Arc::new(Slots(
@@ -209,22 +203,21 @@ impl Session {
         }
 
         let match_live = Arc::new(AtomicBool::new(false));
-        let (sample_tx, sample_rx) = if full.is_some() {
+        let want_samples = full
+            .as_ref()
+            .is_some_and(|f| f.rule.mode == MatchMode::Screen);
+        let (sample_tx, sample_rx, sample_recycle_tx, sample_recycle_rx) = if want_samples {
             let (tx, rx) = sync_channel(2);
-            (Some(tx), Some(rx))
+            let (rtx, rrx) = sync_channel(2);
+            (Some(tx), Some(rx), Some(rtx), Some(rrx))
         } else {
-            (None, None)
+            (None, None, None, None)
         };
 
-        let hwnd = match target {
-            Target::Window(h) => Some(h),
-            Target::PrimaryMonitor => None,
-        };
         let cap = {
             let w = wake.clone();
             let a = capture::CaptureArgs {
                 gpu: gpu.clone(),
-                item: Sendable(item),
                 hwnd,
                 aspect: src_w as f64 / src_h as f64,
                 out_w,
@@ -238,6 +231,7 @@ impl Session {
                 stats: stats.clone(),
                 shutdown: shutdown.clone(),
                 sample_tx,
+                sample_recycle_rx,
             };
             let label = label.to_string();
             std::thread::Builder::new()
@@ -291,11 +285,18 @@ impl Session {
             );
             let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
             std::thread::spawn(move || {
+                // SAFETY: lowers CPU/memory priority for this periodic stats thread only.
+                unsafe {
+                    let _ = windows::Win32::System::Threading::SetThreadPriority(
+                        windows::Win32::System::Threading::GetCurrentThread(),
+                        windows::Win32::System::Threading::THREAD_MODE_BACKGROUND_BEGIN,
+                    );
+                }
                 let (mut last_t, mut last_cpu, mut last_bytes, mut last_seen, mut last_abytes) =
                     (Instant::now(), cpu_time(), 0u64, 0u64, 0u64);
                 let t0 = Instant::now();
                 while !shutdown.load(Relaxed) {
-                    std::thread::sleep(Duration::from_millis(250));
+                    std::thread::sleep(Duration::from_millis(500));
                     if last_t.elapsed() < Duration::from_secs(5) {
                         continue;
                     }
@@ -337,24 +338,27 @@ impl Session {
             })
         };
 
-        let watcher = match (full, sample_rx) {
-            (Some(opts), Some(rx)) => {
-                log(format!(
-                    "[{label}] Apex full-match recording is on (max {} min). Waiting for match HUD.",
-                    opts.max_minutes
-                ));
-                let shutdown = shutdown.clone();
-                let shared = shared.clone();
-                let live = match_live.clone();
-                let id = id.to_string();
-                let label = label.to_string();
-                std::thread::Builder::new()
-                    .name("apex-match".into())
-                    .spawn(move || watch_match(opts, rx, shutdown, shared, live, id, label))
-                    .ok()
-            }
-            _ => None,
-        };
+        let watcher = full.and_then(|opts| {
+            log(format!(
+                "[{label}] full-match recording is on (mode {}, max {} min)",
+                opts.rule.mode.name(),
+                opts.rule.max_minutes
+            ));
+            let args = WatchArgs {
+                opts,
+                samples: sample_rx,
+                recycle_tx: sample_recycle_tx,
+                shutdown: shutdown.clone(),
+                shared: shared.clone(),
+                live: match_live.clone(),
+                id: id.to_string(),
+                label: label.to_string(),
+            };
+            std::thread::Builder::new()
+                .name("match-watch".into())
+                .spawn(move || watch_match(args))
+                .ok()
+        });
         let full_match = watcher.is_some();
 
         Ok(Session {
@@ -520,55 +524,142 @@ impl Session {
     }
 }
 
-fn watch_match(
+struct WatchArgs {
     opts: FullMatch,
-    samples: Receiver<SampleFrame>,
+    samples: Option<Receiver<SampleFrame>>,
+    recycle_tx: Option<SyncSender<Vec<u8>>>,
     shutdown: Arc<AtomicBool>,
     shared: Arc<Shared>,
     live: Arc<AtomicBool>,
     id: String,
     label: String,
-) {
-    // SAFETY: joins the process MTA so WinRT OCR can run on this thread.
+}
+
+fn watch_match(a: WatchArgs) {
+    // SAFETY: joins the process MTA for WinRT OCR and lowers this thread to background CPU/memory priority.
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(
             None,
             windows::Win32::System::Com::COINIT_MULTITHREADED,
         );
+        let _ = windows::Win32::System::Threading::SetThreadPriority(
+            windows::Win32::System::Threading::GetCurrentThread(),
+            windows::Win32::System::Threading::THREAD_MODE_BACKGROUND_BEGIN,
+        );
     }
-    let mut detector = Detector::new(opts.max_minutes);
+    match a.opts.rule.mode {
+        MatchMode::Window => watch_window_match(a),
+        MatchMode::Screen => watch_screen_match(a),
+    }
+}
+
+fn watch_window_match(a: WatchArgs) {
+    let WatchArgs {
+        opts,
+        shutdown,
+        shared,
+        live,
+        id,
+        label,
+        ..
+    } = a;
+    let keep = Arc::new(AtomicBool::new(true));
+    let mut writer = open_match_writer(&opts, &shared, &keep, &id, &label);
+    if writer.is_some() {
+        live.store(true, Relaxed);
+    }
+    let max_dur = Duration::from_secs(opts.rule.max_minutes.max(1) as u64 * 60);
+    let mut started = Instant::now();
+    let mut last_space_check = Instant::now();
+    while !shutdown.load(Relaxed) {
+        std::thread::sleep(Duration::from_millis(500));
+        if writer.is_none() {
+            continue;
+        }
+        if started.elapsed() >= max_dur {
+            log(format!(
+                "[{label}] reached max match length ({} min), saving and starting a new segment",
+                opts.rule.max_minutes
+            ));
+            finish_match(&mut writer, &shared, &live, true, &keep);
+            writer = open_match_writer(&opts, &shared, &keep, &id, &label);
+            if writer.is_some() {
+                live.store(true, Relaxed);
+                started = Instant::now();
+            }
+        } else if last_space_check.elapsed() >= Duration::from_secs(10) {
+            last_space_check = Instant::now();
+            if free_bytes(&opts.clips_dir).is_some_and(|b| b < MATCH_FREE_LOW) {
+                log(format!(
+                    "[{label}] disk space is low; saving the match recorded so far"
+                ));
+                finish_match(&mut writer, &shared, &live, true, &keep);
+            }
+        }
+    }
+    if writer.is_some() {
+        log(format!(
+            "[{label}] window closed, saving the full-match recording"
+        ));
+        finish_match(&mut writer, &shared, &live, true, &keep);
+    }
+}
+
+fn watch_screen_match(a: WatchArgs) {
+    let WatchArgs {
+        opts,
+        samples,
+        recycle_tx,
+        shutdown,
+        shared,
+        live,
+        id,
+        label,
+    } = a;
+    let (Some(samples), Some(recycle_tx)) = (samples, recycle_tx) else {
+        return;
+    };
+    let mut detector = Detector::new(opts.rule.clone());
     let mut writer: Option<JoinHandle<()>> = None;
     let keep = Arc::new(AtomicBool::new(true));
     let mut last_space_check = Instant::now();
     let mut was_recording = false;
 
     while !shutdown.load(Relaxed) {
-        let frame = match samples.recv_timeout(Duration::from_millis(400)) {
+        let frame = match samples.recv_timeout(Duration::from_millis(500)) {
             Ok(f) => f,
             Err(_) => continue,
         };
-        if detector.recording() && last_space_check.elapsed() >= Duration::from_secs(2) {
+        if detector.recording() && last_space_check.elapsed() >= Duration::from_secs(10) {
             last_space_check = Instant::now();
             if free_bytes(&opts.clips_dir).is_some_and(|b| b < MATCH_FREE_LOW) {
                 log(format!(
-                    "[{label}] disk space is low; saving the Apex match recorded so far"
+                    "[{label}] disk space is low; saving the match recorded so far"
                 ));
                 finish_match(&mut writer, &shared, &live, true, &keep);
-                detector = Detector::new(opts.max_minutes);
+                detector = Detector::new(opts.rule.clone());
+                let _ = recycle_tx.try_send(frame.bgra);
                 continue;
             }
         }
-        match detector.observe_frame(&frame, Instant::now()) {
+        let action = detector.observe_frame(&frame, Instant::now());
+        let _ = recycle_tx.try_send(frame.bgra);
+        match action {
             Action::Start => {
-                if let Some(h) = on_match_start(&opts, &shared, &keep, &id, &label, &mut detector) {
+                if let Some(h) = open_match_writer(&opts, &shared, &keep, &id, &label) {
                     writer = Some(h);
                     live.store(true, Relaxed);
+                } else {
+                    detector = Detector::new(opts.rule.clone());
                 }
             }
-            Action::Save => on_match_end(&mut writer, &shared, &live, &keep, &label),
+            Action::Save => {
+                log(format!("[{label}] match ended, saving"));
+                finish_match(&mut writer, &shared, &live, true, &keep);
+            }
             Action::Discard => {
                 log(format!(
-                    "[{label}] lobby or firing range detected, discarding the temporary match file"
+                    "[{label}] lobby or excluded mode detected, discarding the temporary match file"
                 ));
                 finish_match(&mut writer, &shared, &live, false, &keep);
             }
@@ -577,7 +668,7 @@ fn watch_match(
         let recording = detector.recording();
         if recording != was_recording {
             log(format!(
-                "[{label}] Apex state: {}",
+                "[{label}] match state: {}",
                 if recording { "in match" } else { "lobby" }
             ));
             was_recording = recording;
@@ -585,54 +676,36 @@ fn watch_match(
     }
     if writer.is_some() {
         log(format!(
-            "[{label}] recording stopped, saving the Apex match in progress"
+            "[{label}] recording stopped, saving the match in progress"
         ));
         finish_match(&mut writer, &shared, &live, true, &keep);
     }
 }
 
-/// 對局開始：建立整場 MP4 並開始寫入。之後若要加戰績或 Webhook，從這裡擴充。
-fn on_match_start(
+fn open_match_writer(
     opts: &FullMatch,
     shared: &Arc<Shared>,
     keep: &Arc<AtomicBool>,
     id: &str,
     label: &str,
-    detector: &mut Detector,
 ) -> Option<JoinHandle<()>> {
     if free_bytes(&opts.clips_dir).is_none_or(|b| b < MATCH_FREE_START) {
         log(format!(
             "[{label}] not enough disk space to start a full-match recording"
         ));
-        *detector = Detector::new(opts.max_minutes);
         return None;
     }
     keep.store(true, Relaxed);
     match start_writer(opts, shared, keep, id, label) {
         Ok(h) => {
-            log(format!(
-                "[{label}] Apex match started, writing the full match"
-            ));
+            log(format!("[{label}] match started, writing the full match"));
             Some(h)
         }
         Err(e) => {
             log(format!("[{label}] could not start match file: {e}"));
-            *detector = Detector::new(opts.max_minutes);
             None
         }
     }
-}
-
-/// 對局結束：停止寫檔並把整場存到 clips。之後若要加戰績或 Webhook，從這裡擴充。
-fn on_match_end(
-    writer: &mut Option<JoinHandle<()>>,
-    shared: &Shared,
-    live: &AtomicBool,
-    keep: &AtomicBool,
-    label: &str,
-) {
-    log(format!("[{label}] Apex match ended, saving"));
-    finish_match(writer, shared, live, true, keep);
 }
 
 fn finish_match(
@@ -718,7 +791,13 @@ fn start_writer(
                         }
                     }
                     Ok(MatchPkt::Audio(p)) => {
-                        let _ = stream.push_audio(p);
+                        if let Err(e) = stream.push_audio(p) {
+                            log(format!(
+                                "[{label}] match audio write failed: 0x{:08X} {}",
+                                e.code().0,
+                                e.message()
+                            ));
+                        }
                     }
                     Err(_) => break,
                 }

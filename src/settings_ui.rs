@@ -4,6 +4,7 @@
 
 use crate::config::{self, Settings};
 use crate::games::{self, Game};
+use crate::match_detect::{MatchMode, MatchRule, Roi};
 use crate::tray;
 use crate::util::log;
 use cpui::{
@@ -31,12 +32,11 @@ static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static WAKER: Mutex<Option<Waker>> = Mutex::new(None);
 static PENDING: Mutex<Option<Draft>> = Mutex::new(None);
 
-const PAGES: [(Page, &str, IconName); 6] = [
+const PAGES: [(Page, &str, IconName); 5] = [
     (Page::Video, "影像", IconName::Video),
     (Page::Audio, "音訊", IconName::Headphones),
     (Page::Hotkeys, "熱鍵", IconName::Keyboard),
     (Page::Behaviour, "行為", IconName::Settings),
-    (Page::Apex, "Apex", IconName::PlaySquare),
     (Page::Games, "遊戲", IconName::List),
 ];
 
@@ -58,8 +58,75 @@ enum Page {
     Audio,
     Hotkeys,
     Behaviour,
-    Apex,
     Games,
+}
+
+/// Text buffers for editing the selected game's exe list and screen-detection rules.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct GameForm {
+    exe: String,
+    health_roi: String,
+    hud_roi: String,
+    start_words: String,
+    start_rois: String,
+    lobby_words: String,
+    lobby_rois: String,
+    ignore_words: String,
+    ignore_rois: String,
+    spectate_words: String,
+    spectate_rois: String,
+    end_words: String,
+    end_rois: String,
+}
+
+impl GameForm {
+    fn from_game(game: Option<&Game>) -> Self {
+        let Some(g) = game else {
+            return Self::default();
+        };
+        let m = &g.match_record;
+        Self {
+            exe: g.exe.join(", "),
+            health_roi: m.health_roi.map(fmt_roi).unwrap_or_default(),
+            hud_roi: m.hud_roi.map(fmt_roi).unwrap_or_default(),
+            start_words: m.start_words.join(", "),
+            start_rois: fmt_rois(&m.start_rois),
+            lobby_words: m.lobby_words.join(", "),
+            lobby_rois: fmt_rois(&m.lobby_rois),
+            ignore_words: m.ignore_words.join(", "),
+            ignore_rois: fmt_rois(&m.ignore_rois),
+            spectate_words: m.spectate_words.join(", "),
+            spectate_rois: fmt_rois(&m.spectate_rois),
+            end_words: m.end_words.join(", "),
+            end_rois: fmt_rois(&m.end_rois),
+        }
+    }
+
+    fn apply_to(&self, game: &mut Game) -> Result<(), String> {
+        let m = &mut game.match_record;
+        let health_roi = parse_opt_roi(&self.health_roi, "血條區域")?;
+        let hud_roi = parse_opt_roi(&self.hud_roi, "輔助 HUD 區域")?;
+        let start_rois = parse_rois(&self.start_rois, "開局辨識區域")?;
+        let lobby_rois = parse_rois(&self.lobby_rois, "大廳辨識區域")?;
+        let ignore_rois = parse_rois(&self.ignore_rois, "排除辨識區域")?;
+        let spectate_rois = parse_rois(&self.spectate_rois, "觀戰辨識區域")?;
+        let end_rois = parse_rois(&self.end_rois, "結算辨識區域")?;
+
+        game.exe = split_words(&self.exe);
+        m.health_roi = health_roi;
+        m.hud_roi = hud_roi;
+        m.start_rois = start_rois;
+        m.start_words = split_words(&self.start_words);
+        m.lobby_rois = lobby_rois;
+        m.lobby_words = split_words(&self.lobby_words);
+        m.ignore_rois = ignore_rois;
+        m.ignore_words = split_words(&self.ignore_words);
+        m.spectate_rois = spectate_rois;
+        m.spectate_words = split_words(&self.spectate_words);
+        m.end_rois = end_rois;
+        m.end_words = split_words(&self.end_words);
+        Ok(())
+    }
 }
 
 struct Editor {
@@ -69,7 +136,7 @@ struct Editor {
     clips_edit: String,
     page: Page,
     selected: usize,
-    exe_edit: String,
+    form: GameForm,
     status: String,
     error: String,
     font_ok: bool,
@@ -86,16 +153,57 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn exe_text(game: Option<&Game>) -> String {
-    game.map(|g| g.exe.join(", ")).unwrap_or_default()
-}
-
-fn split_exe(text: &str) -> Vec<String> {
-    text.split([',', ';', '\n'])
+fn split_words(text: &str) -> Vec<String> {
+    text.split([',', '，', ';', '；', '\n'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+fn fmt_roi(r: Roi) -> String {
+    format!("{}, {}, {}, {}", r.x0, r.y0, r.x1, r.y1)
+}
+
+fn fmt_rois(rois: &[Roi]) -> String {
+    rois.iter()
+        .copied()
+        .map(fmt_roi)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn parse_opt_roi(text: &str, label: &str) -> Result<Option<Roi>, String> {
+    let trimmed = text.trim().trim_matches(['[', ']']);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let nums: Option<Vec<f32>> = trimmed
+        .split([',', '，', ' ', '\t'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f32>().ok())
+        .collect();
+    if let Some(v) = nums {
+        if let Ok(arr) = <[f32; 4]>::try_from(v) {
+            if let Ok(roi) = Roi::try_from(arr) {
+                return Ok(Some(roi));
+            }
+        }
+    }
+    Err(format!(
+        "「{label}」格式錯誤：請輸入 4 個 0~1 的比例值（x0, y0, x1, y1，且左上小於右下），例如 0.05, 0.90, 0.18, 0.95"
+    ))
+}
+
+fn parse_rois(text: &str, label: &str) -> Result<Vec<Roi>, String> {
+    let mut out = Vec::new();
+    for part in text.split([';', '；', '\n']) {
+        if let Some(roi) = parse_opt_roi(part, label)? {
+            out.push(roi);
+        }
+    }
+    Ok(out)
 }
 
 fn game_label(game: &Game) -> String {
@@ -104,10 +212,12 @@ fn game_label(game: &Game) -> String {
     } else {
         &game.name
     };
-    if game.enabled {
-        name.to_string()
-    } else {
+    if !game.enabled {
         format!("{name}（停用）")
+    } else if game.match_record.enabled {
+        format!("{name}（整場）")
+    } else {
+        name.to_string()
     }
 }
 
@@ -181,8 +291,8 @@ fn shared_options() -> Options {
 
 fn window_options() -> Options {
     let mut options = Options::new("AirClip 設定")
-        .size(920, 680)
-        .min_size(760, 560)
+        .size(960, 720)
+        .min_size(780, 580)
         .centered();
     if let Some(icon) = app_icon() {
         options = options.icon(icon);
@@ -199,14 +309,14 @@ fn wake() {
 impl Editor {
     fn new(draft: Draft, font_ok: bool) -> Self {
         let clips_edit = config::clips_dir_setting(&draft.settings.clips_dir, &draft.base);
-        let exe_edit = exe_text(draft.games.first());
+        let form = GameForm::from_game(draft.games.first());
         Self {
             baseline_settings: draft.settings.clone(),
             baseline_games: draft.games.clone(),
             clips_edit,
             page: Page::Video,
             selected: 0,
-            exe_edit,
+            form,
             status: String::new(),
             error: String::new(),
             font_ok,
@@ -217,8 +327,13 @@ impl Editor {
     }
 
     fn dirty(&self) -> bool {
-        self.current_settings() != self.baseline_settings
-            || self.current_games() != self.baseline_games
+        if self.current_settings() != self.baseline_settings {
+            return true;
+        }
+        match self.current_games() {
+            Ok(games) => games != self.baseline_games,
+            Err(_) => true,
+        }
     }
 
     fn current_settings(&self) -> Settings {
@@ -227,27 +342,37 @@ impl Editor {
         s
     }
 
-    fn current_games(&self) -> Vec<Game> {
+    fn current_games(&self) -> Result<Vec<Game>, String> {
         let mut games = self.draft.games.clone();
         if let Some(g) = games.get_mut(self.selected) {
-            g.exe = split_exe(&self.exe_edit);
+            self.form.apply_to(g)?;
         }
-        games
+        Ok(games)
     }
 
-    fn commit_exe(&mut self) {
-        if let Some(g) = self.draft.games.get_mut(self.selected) {
-            g.exe = split_exe(&self.exe_edit);
+    fn commit_form(&mut self) -> bool {
+        let Some(g) = self.draft.games.get_mut(self.selected) else {
+            return true;
+        };
+        match self.form.apply_to(g) {
+            Ok(()) => true,
+            Err(e) => {
+                self.error = e;
+                false
+            }
         }
     }
 
     fn show_selected(&mut self) {
         self.selected = self.selected.min(self.draft.games.len().saturating_sub(1));
-        self.exe_edit = exe_text(self.draft.games.get(self.selected));
+        self.form = GameForm::from_game(self.draft.games.get(self.selected));
     }
 
     fn select_game(&mut self, i: usize) {
-        self.commit_exe();
+        if !self.commit_form() {
+            return;
+        }
+        self.error.clear();
         self.selected = i;
         self.show_selected();
     }
@@ -274,7 +399,9 @@ impl Editor {
     }
 
     fn save(&mut self) -> bool {
-        self.commit_exe();
+        if !self.commit_form() {
+            return false;
+        }
         let settings = self.current_settings();
         if let Some(problem) = config::check(&settings) {
             self.error = format!("設定無效：{problem}");
@@ -300,7 +427,7 @@ impl Editor {
         self.baseline_settings = settings;
         self.baseline_games = self.draft.games.clone();
         self.error.clear();
-        self.status = "已儲存並套用。影像與音訊會在下次開始錄影時生效。".into();
+        self.status = "已儲存並套用（若正在寫入整場對局，影像與音訊會在下次錄影生效）。".into();
         notify_saved();
         true
     }
@@ -432,33 +559,10 @@ impl Editor {
             );
         });
         ui.card().children(|ui| {
-            let mut gpu = self.draft.settings.cfg.gpu_prio.unwrap_or(-3);
             ui.field("GPU 優先權")
-                .description("預設 -3，讓遊戲優先使用 GPU。0 為 Windows 預設。下次開始錄影時生效。")
+                .description("-7 到 7，預設 0（Windows 預設）。負值代表讓遊戲優先使用 GPU。")
                 .children(|ui| {
-                    ui.number_input(&mut gpu, -7..=7);
-                });
-            self.draft.settings.cfg.gpu_prio = Some(gpu);
-        });
-    }
-
-    fn page_apex(&mut self, ui: &mut Ui<'_>) {
-        page_title(
-            ui,
-            "Apex 整場錄影",
-            "只影響 games.toml 裡 id 為 apex 的遊戲。適用普通、積分賽、混合模式與訓練場以外的對局。",
-        );
-        ui.card().children(|ui| {
-            ui.switch(
-                &mut self.draft.settings.apex_full_match,
-                "對局 HUD 出現且大廳選單消失後把整場寫入 clips",
-            );
-            ui.field("最長分鐘數")
-                .description(
-                    "結束畫面沒認出來時，到達上限仍會存檔。預設 40 分鐘，大約每分鐘 60 MB。",
-                )
-                .children(|ui| {
-                    ui.number_input(&mut self.draft.settings.apex_max_minutes, 5..=180);
+                    ui.number_input(&mut self.draft.settings.cfg.gpu_prio, -7..=7);
                 });
         });
     }
@@ -466,86 +570,92 @@ impl Editor {
     fn page_games(&mut self, ui: &mut Ui<'_>) {
         page_title(
             ui,
-            "遊戲",
-            "偵測時依清單順序，取第一個正在執行且已啟用的遊戲。",
+            "遊戲與整場錄影",
+            "偵測時依清單順序取第一個正在執行且已啟用的遊戲；每個遊戲都可獨立開啟整場對局錄影與辨識規則。",
         );
         if self.draft.games_locked {
             ui.alert("目前以 --exe 測試模式執行，遊戲清單由命令列決定，此頁僅供檢視。")
                 .warning();
         }
         let locked = self.draft.games_locked;
-        ui.card().children(|ui| {
-            ui.row().gap(16).w_fill().items_start().children(|ui| {
-                ui.column().w(200).gap(8).children(|ui| {
-                    ui.row().gap(8).disabled(locked).children(|ui| {
-                        if ui.button("新增").clicked() {
-                            self.commit_exe();
-                            let id = unique_game_id(&self.draft.games);
-                            self.draft.games.push(Game {
-                                id,
-                                name: "新遊戲".into(),
-                                exe: vec!["game.exe".into()],
-                                enabled: true,
+        ui.row().gap(16).w_fill().items_start().children(|ui| {
+            ui.card().w(210).children(|ui| {
+                ui.row().gap(8).disabled(locked).children(|ui| {
+                    if ui.button("新增").clicked() && self.commit_form() {
+                        let id = unique_game_id(&self.draft.games);
+                        self.draft.games.push(Game {
+                            id,
+                            name: "新遊戲".into(),
+                            exe: vec!["game.exe".into()],
+                            enabled: true,
+                            match_record: MatchRule::starter(),
+                        });
+                        self.error.clear();
+                        self.selected = self.draft.games.len() - 1;
+                        self.show_selected();
+                    }
+                    if ui.button("刪除").outline().clicked() && !self.draft.games.is_empty() {
+                        self.draft.games.remove(self.selected);
+                        self.error.clear();
+                        self.show_selected();
+                    }
+                });
+                ui.sidebar_label("清單");
+                if locked {
+                    let mut pick = self.selected;
+                    for (i, game) in self.draft.games.iter().enumerate() {
+                        ui.sidebar_item(&mut pick, i, game_label(game));
+                    }
+                    if pick != self.selected {
+                        self.select_game(pick);
+                    }
+                } else {
+                    let selected_id = self
+                        .draft
+                        .games
+                        .get(self.selected)
+                        .map(|g| g.id.clone())
+                        .unwrap_or_default();
+                    let mut clicked = None;
+                    let moved = ui
+                        .reorderable(&mut self.draft.games, |game| game.id.clone())
+                        .w_fill()
+                        .gap(4)
+                        .show(|ui, game, item| {
+                            let on = game.id == selected_id;
+                            let row = ui.row().w_fill().px(8).py(6).gap(8).rounded_md();
+                            let row = if on { row.bg_muted() } else { row };
+                            row.children(|ui| {
+                                let muted = ui.theme().muted_foreground;
+                                ui.icon(IconName::GripVertical).text_color(muted);
+                                ui.text(game_label(game));
                             });
-                            self.selected = self.draft.games.len() - 1;
-                            self.show_selected();
-                        }
-                        if ui.button("刪除").outline().clicked() && !self.draft.games.is_empty() {
-                            self.draft.games.remove(self.selected);
-                            self.show_selected();
-                        }
-                    });
-                    ui.sidebar_label("清單");
-                    if locked {
-                        let mut pick = self.selected;
-                        for (i, game) in self.draft.games.iter().enumerate() {
-                            ui.sidebar_item(&mut pick, i, game_label(game));
-                        }
-                        if pick != self.selected {
-                            self.select_game(pick);
-                        }
-                    } else {
-                        self.commit_exe();
-                        let selected_id = self
-                            .draft
-                            .games
-                            .get(self.selected)
-                            .map(|g| g.id.clone())
-                            .unwrap_or_default();
-                        let mut clicked = None;
-                        let moved = ui
-                            .reorderable(&mut self.draft.games, |game| game.id.clone())
-                            .w_fill()
-                            .gap(4)
-                            .show(|ui, game, item| {
-                                let on = game.id == selected_id;
-                                let row = ui.row().w_fill().px(8).py(6).gap(8).rounded_md();
-                                let row = if on { row.bg_muted() } else { row };
-                                row.children(|ui| {
-                                    let muted = ui.theme().muted_foreground;
-                                    ui.icon(IconName::GripVertical).text_color(muted);
-                                    ui.text(game_label(game));
-                                });
-                                if item.clicked() {
-                                    clicked = Some(game.id.clone());
-                                }
-                            });
-                        if let Some((from, to)) = moved {
-                            self.selected = moved_index(self.selected, from, to);
-                            self.show_selected();
-                        }
-                        if let Some(id) = clicked {
-                            if let Some(i) = self.draft.games.iter().position(|g| g.id == id) {
+                            if item.clicked() {
+                                clicked = Some(game.id.clone());
+                            }
+                        });
+                    if let Some((from, to)) = moved {
+                        self.selected = moved_index(self.selected, from, to);
+                    }
+                    if let Some(id) = clicked {
+                        if let Some(i) = self.draft.games.iter().position(|g| g.id == id) {
+                            if i != self.selected {
                                 self.select_game(i);
                             }
                         }
                     }
-                });
-                ui.column().w_fill().gap(8).disabled(locked).children(|ui| {
-                    if self.draft.games.get(self.selected).is_none() {
+                }
+            });
+
+            ui.column().w_fill().gap(12).disabled(locked).children(|ui| {
+                if self.draft.games.get(self.selected).is_none() {
+                    ui.card().children(|ui| {
                         ui.text("尚未加入任何遊戲。").muted();
-                        return;
-                    }
+                    });
+                    return;
+                }
+
+                ui.card().children(|ui| {
                     {
                         let game = &mut self.draft.games[self.selected];
                         ui.switch(&mut game.enabled, "啟用這個遊戲");
@@ -557,10 +667,123 @@ impl Editor {
                         });
                     }
                     ui.field("exe 名稱")
-                        .description("逗號分隔。")
+                        .description("逗號分隔，不分大小寫。")
                         .children(|ui| {
-                            ui.text_input(&mut self.exe_edit);
+                            ui.text_input(&mut self.form.exe);
                         });
+                });
+
+                ui.card().children(|ui| {
+                    let mode = {
+                        let m = &mut self.draft.games[self.selected].match_record;
+                        ui.heading("整場對局錄影");
+                        ui.switch(
+                            &mut m.enabled,
+                            "啟用整場對局錄影（大廳只保留緩衝，對局開始後將整場寫入 clips）",
+                        );
+                        ui.field("最長分鐘數")
+                            .description(
+                                "超過上限仍會自動存檔。預設 40 分鐘（8000 kbps 約每分鐘 60 MB）。",
+                            )
+                            .children(|ui| {
+                                ui.number_input(&mut m.max_minutes, 5..=180);
+                            });
+                        ui.field("偵測方式").children(|ui| {
+                            ui.segmented(&mut m.mode).children(|group| {
+                                group.item(MatchMode::Screen, "畫面辨識 (HUD / 文字)");
+                                group.item(MatchMode::Window, "視窗開啟即整場");
+                            });
+                        });
+                        m.mode
+                    };
+
+                    if mode == MatchMode::Window {
+                        ui.text(
+                            "適合大廳與對局分屬不同執行檔的遊戲（例如英雄聯盟 League of Legends.exe）：對局視窗出現即開始寫檔，視窗關閉即存檔，無須設定區域或關鍵字。",
+                        )
+                        .muted()
+                        .text_sm();
+                    } else {
+                        ui.text(
+                            "區域格式為 x0, y0, x1, y1（0~1 畫面比例，1080p/1440p/4K 皆通用）；多組區域用分號「;」分隔，留空則掃描全畫面。",
+                        )
+                        .muted()
+                        .text_sm();
+                        ui.field("血條區域（選填）")
+                            .description(
+                                "偵測暗底上的白/紅橫向血條（例如 0.05, 0.90, 0.18, 0.95）。留空則改用下方開局關鍵字。",
+                            )
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.health_roi);
+                            });
+                        ui.field("輔助 HUD 區域（選填）")
+                            .description(
+                                "例如右下角武器/技能列（0.80, 0.88, 0.95, 0.95），與血條同時出現才算進入對局。",
+                            )
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.hud_roi);
+                            });
+                        ui.field("開局關鍵字（選填）")
+                            .description(
+                                "逗號分隔。未設血條/HUD 區域時必填（例如 BUY PHASE, ROUND 1, 購買階段）。",
+                            )
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.start_words);
+                            });
+                        ui.field("開局辨識區域（選填）")
+                            .description("多組以分號分隔；留空則掃描全畫面。")
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.start_rois);
+                            });
+                        ui.field("大廳關鍵字")
+                            .description(
+                                "出現時不開錄；對局中回到大廳則自動存檔（例如 play, 遊玩, 商店）。",
+                            )
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.lobby_words);
+                            });
+                        ui.field("大廳辨識區域（選填）")
+                            .description("例如頂部選單列 0.20, 0.00, 0.80, 0.12；留空則掃描全畫面。")
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.lobby_rois);
+                            });
+                        ui.field("排除模式關鍵字（選填）")
+                            .description(
+                                "例如訓練場、靶場（firing range, practice, 訓練場），誤開錄時會自動捨棄暫存檔。",
+                            )
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.ignore_words);
+                            });
+                        ui.field("排除辨識區域（選填）")
+                            .description("多組以分號分隔；留空則掃描全畫面。")
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.ignore_rois);
+                            });
+                        ui.field("觀戰關鍵字（選填）")
+                            .description(
+                                "陣亡進入觀戰時繼續錄到結算畫面（例如 spectating, 觀戰中）。",
+                            )
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.spectate_words);
+                            });
+                        ui.field("觀戰辨識區域（選填）")
+                            .description("多組以分號分隔；留空則掃描全畫面。")
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.spectate_rois);
+                            });
+                        ui.field("結算關鍵字")
+                            .description(
+                                "出現時結束對局並存檔（例如 victory, defeat, champion, 勝利, 敗北）。",
+                            )
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.end_words);
+                            });
+                        ui.field("結算辨識區域（選填）")
+                            .description("多組以分號分隔；留空則掃描全畫面。")
+                            .children(|ui| {
+                                ui.text_input(&mut self.form.end_rois);
+                            });
+                    }
                 });
             });
         });
@@ -605,8 +828,8 @@ impl Editor {
                 for (value, label, icon) in PAGES {
                     ui.sidebar_item(&mut page, value, label).icon(icon);
                 }
-                if page != self.page {
-                    self.commit_exe();
+                if page != self.page && self.commit_form() {
+                    self.error.clear();
                     self.page = page;
                 }
             });
@@ -629,13 +852,12 @@ impl Editor {
                         Page::Audio => self.page_audio(ui),
                         Page::Hotkeys => self.page_hotkeys(ui),
                         Page::Behaviour => self.page_behaviour(ui),
-                        Page::Apex => self.page_apex(ui),
                         Page::Games => self.page_games(ui),
                     }
                 });
                 ui.column().w_fill().p(16).gap(8).children(|ui| {
                     ui.text(
-                        "熱鍵、遊戲清單、提示音、通知、資料夾與 Apex 整場錄影會立刻生效。影像與音訊在下次開始錄影時生效。",
+                        "儲存後會立即套用（若正在寫入整場對局，影像、音訊與辨識變更會在該場結束或下次錄影時生效）。",
                     )
                     .muted()
                     .text_sm();
@@ -755,4 +977,28 @@ pub fn run_host() {
         log(format!("settings window failed: {e}"));
     }
     *locked(&WAKER) = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_form_roundtrips_and_validates_rois() {
+        let mut game = games::parse(games::DEFAULT).unwrap().remove(0);
+        let form = GameForm::from_game(Some(&game));
+        let mut copy = game.clone();
+        form.apply_to(&mut copy).unwrap();
+        assert_eq!(copy, game);
+
+        // Full-width Chinese punctuation is accepted seamlessly.
+        let rois = parse_rois("0.1, 0.2, 0.3, 0.4； 0.5，0.5，0.9，0.9", "測試").unwrap();
+        assert_eq!(rois.len(), 2);
+        assert!(parse_opt_roi("0.8, 0.2, 0.1, 0.9", "測試").is_err());
+        assert!(parse_opt_roi("0.1, 0.2, 1.5, 0.9", "測試").is_err());
+        assert_eq!(parse_opt_roi("  ", "測試").unwrap(), None);
+
+        game.match_record.enabled = true;
+        assert!(game_label(&game).contains("整場"));
+    }
 }

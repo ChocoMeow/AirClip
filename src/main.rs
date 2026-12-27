@@ -4,17 +4,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod aac;
-mod apex;
 mod app;
 mod audio;
 mod capture;
 mod config;
 mod convert;
 mod detect;
-mod dup;
 mod encoder;
 mod games;
 mod gpu;
+mod match_detect;
 mod mixer;
 mod mp4;
 mod ring;
@@ -43,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, M
 const USAGE: &str = "AirClip runs from the system tray. Open Settings from the tray icon, or edit config.toml and games.toml next to the exe.\n\n\
 Testing options:\n  --console             show the log in a console\n  --exe name.exe        record this program instead of games.toml\n  \
 --monitor             record the whole primary monitor\n  --secs N              quit after N seconds\n  --auto-save N         save once, N seconds into a recording, then quit\n  \
---height/--fps/--bitrate/--buffer N, --game-gain/--mic-gain X, --audio-kbps N, --audio-offset-ms N,\n  --save-key N (F number), --quit-key N, --gpu-prio N, --no-mic, --no-game-audio,\n  \
+--height/--fps/--bitrate/--buffer N, --game-gain/--mic-gain X, --audio-kbps N,\n  --audio-offset-ms N, --save-key N (F number), --quit-key N, --gpu-prio N, --no-mic, --no-game-audio,\n  \
 --normal-priority, --out dir, --games path";
 
 /// Command-line flags. They override config.toml (also after a reload).
@@ -116,7 +115,7 @@ impl Cli {
         cfg.fps = self.fps.unwrap_or(cfg.fps);
         cfg.bitrate_kbps = self.bitrate.unwrap_or(cfg.bitrate_kbps);
         cfg.buffer_secs = self.buffer.unwrap_or(cfg.buffer_secs);
-        cfg.gpu_prio = self.gpu_prio.or(cfg.gpu_prio);
+        cfg.gpu_prio = self.gpu_prio.unwrap_or(cfg.gpu_prio);
         cfg.audio.game_gain = self.game_gain.unwrap_or(cfg.audio.game_gain);
         cfg.audio.mic_gain = self.mic_gain.unwrap_or(cfg.audio.mic_gain);
         cfg.audio.kbps = self.audio_kbps.unwrap_or(cfg.audio.kbps);

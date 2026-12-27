@@ -209,7 +209,9 @@ pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
     } else {
         path.parent().unwrap_or(path).to_path_buf()
     };
-    let _ = std::fs::create_dir_all(&dir);
+    if !dir.exists() {
+        let _ = std::fs::create_dir_all(&dir);
+    }
     let wide = HSTRING::from(dir.as_os_str());
     let mut free = 0u64;
     // SAFETY: wide is a valid directory path; out-param is a local.
