@@ -22,7 +22,7 @@ AirClip 是一個 Windows 系統匣程式。它會等待 `games.toml` 裡列出�
 
 ## 下載與執行
 
-若 GitHub Releases 已提供建置結果，下載 `AirClip.exe`，放到可寫入的資料夾後執行即可。簽章與發行者資訊見 [Code signing policy](CODE_SIGNING.md)。
+若 GitHub Releases 已提供建置結果，下載 `AirClip.exe`，放到可寫入的資料夾後執行即可。
 
 第一次執行時，若旁邊沒有設定檔，程式會寫入預設的 `config.toml` 與 `games.toml`。錄好的影片會放到 `clips` 資料夾。系統匣選單的「儲存診斷紀錄」會寫出 `airclip-report.txt`。
 
@@ -92,14 +92,6 @@ cargo test
 推送到 `main` 或開啟 Pull Request 時，GitHub Actions 會在 Windows runner 上執行格式檢查、Clippy、測試與建置。
 
 若要發佈執行檔，建立並推送 `v` 開頭的 tag，例如 `v0.1.0`。Release 工作流程會用 MSVC 建置 `AirClip.exe`，並把它附加到 GitHub Release。壓縮包只包含執行檔；設定檔會在第一次執行時自動產生。
-
-## Code signing policy
-
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-完整政策、團隊角色與隱私說明見 [CODE_SIGNING.md](CODE_SIGNING.md)。
-
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
 ## 授權
 

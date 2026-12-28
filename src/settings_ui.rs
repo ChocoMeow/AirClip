@@ -9,8 +9,8 @@ use crate::match_detect::{MatchMode, MatchRule, Roi};
 use crate::tray;
 use crate::util::log;
 use cpui::{
-    App, AppControl, Appearance, Bitmap, CursorIcon, FileDialog, FontSpec, IconName, Locale,
-    Options, Ui, Waker, Window,
+    Align, App, AppControl, Appearance, Bitmap, CursorIcon, FileDialog, FontSpec, IconName, Locale,
+    Options, Side, Ui, Waker, Window,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
@@ -21,8 +21,10 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const UNSAVED: &str = "unsaved";
+const DELETE_GAME: &str = "delete_game";
 const CLIPS_FOLDER: &str = "clips";
 const WINDOW_PICKER: &str = "window_picker";
+const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 fn settings_window() -> Window {
     Window::named("settings")
@@ -31,16 +33,16 @@ fn settings_window() -> Window {
 static SHOW: AtomicBool = AtomicBool::new(false);
 static QUIT: AtomicBool = AtomicBool::new(false);
 static HOST_FAILED: AtomicBool = AtomicBool::new(false);
+static SIDEBAR_COMPACT: AtomicBool = AtomicBool::new(false);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static WAKER: Mutex<Option<Waker>> = Mutex::new(None);
 static PENDING: Mutex<Option<Draft>> = Mutex::new(None);
 
-const PAGES: [(Page, &str, IconName); 5] = [
+const SETTINGS_PAGES: [(Page, &str, IconName); 4] = [
     (Page::Video, "影像", IconName::Video),
     (Page::Audio, "音訊", IconName::Headphones),
     (Page::Hotkeys, "熱鍵", IconName::Keyboard),
     (Page::Behaviour, "行為", IconName::Settings),
-    (Page::Games, "遊戲", IconName::List),
 ];
 
 /// Snapshot shown in the settings window. Values come from the TOML files, not CLI overrides.
@@ -232,6 +234,7 @@ struct Editor {
     status: String,
     error: String,
     font_ok: bool,
+    sidebar_compact: bool,
     confirm_close: bool,
     hide_after_frame: bool,
 }
@@ -298,12 +301,24 @@ fn parse_rois(text: &str, label: &str) -> Result<Vec<Roi>, String> {
     Ok(out)
 }
 
-fn game_label(game: &Game) -> String {
-    let name = if game.name.is_empty() {
-        &game.id
+#[derive(Clone, Copy)]
+enum TileStyle {
+    Nav(bool),
+    Primary,
+    Outline,
+}
+
+fn game_title(game: &Game) -> &str {
+    let name = game.name.trim();
+    if !name.is_empty() {
+        name
     } else {
-        &game.name
-    };
+        game.id.trim()
+    }
+}
+
+fn game_label(game: &Game) -> String {
+    let name = game_title(game);
     if !game.enabled {
         format!("{name}（停用）")
     } else if game.match_record.enabled {
@@ -311,6 +326,14 @@ fn game_label(game: &Game) -> String {
     } else {
         name.to_string()
     }
+}
+
+fn game_initial(game: &Game) -> String {
+    game_title(game)
+        .chars()
+        .next()
+        .map(|ch| ch.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".into())
 }
 
 fn rgba_to_bitmap(img: Option<&RgbaImage>) -> Option<Bitmap> {
@@ -485,10 +508,16 @@ impl Editor {
             status: String::new(),
             error: String::new(),
             font_ok,
+            sidebar_compact: SIDEBAR_COMPACT.load(Relaxed),
             confirm_close: false,
             hide_after_frame: false,
             draft,
         }
+    }
+
+    fn set_sidebar_compact(&mut self, compact: bool) {
+        self.sidebar_compact = compact;
+        SIDEBAR_COMPACT.store(compact, Relaxed);
     }
 
     fn dirty(&self) -> bool {
@@ -533,12 +562,58 @@ impl Editor {
         self.form = GameForm::from_game(self.draft.games.get(self.selected));
     }
 
+    fn select_page(&mut self, page: Page) {
+        if page != self.page && self.commit_form() {
+            self.error.clear();
+            self.page = page;
+        }
+    }
+
     fn select_game(&mut self, i: usize) {
+        if self.page == Page::Games && i == self.selected {
+            return;
+        }
         if !self.commit_form() {
             return;
         }
         self.error.clear();
+        self.page = Page::Games;
         self.selected = i;
+        self.show_selected();
+    }
+
+    fn open_window_picker(&mut self, target: PickTarget) {
+        if !self.commit_form() {
+            return;
+        }
+        self.error.clear();
+        self.picker.open(target);
+    }
+
+    fn add_manual_game(&mut self) {
+        if !self.commit_form() {
+            return;
+        }
+        let id = unique_game_id(&self.draft.games);
+        self.draft.games.push(Game {
+            id,
+            name: "新遊戲".into(),
+            exe: vec!["game.exe".into()],
+            enabled: true,
+            match_record: MatchRule::starter(),
+        });
+        self.error.clear();
+        self.page = Page::Games;
+        self.selected = self.draft.games.len() - 1;
+        self.show_selected();
+    }
+
+    fn delete_selected_game(&mut self) {
+        if self.draft.games.is_empty() {
+            return;
+        }
+        self.draft.games.remove(self.selected);
+        self.error.clear();
         self.show_selected();
     }
 
@@ -634,19 +709,36 @@ impl Editor {
         );
         let a = &mut self.draft.settings.cfg.audio;
         ui.card().children(|ui| {
-            ui.switch(&mut a.game, "錄製遊戲聲");
-            ui.switch(&mut a.mic, "錄製預設麥克風");
-            ui.switch(&mut a.discord, "錄製 Discord 聲音");
+            for (i, (label, desc, on, gain)) in [
+                (
+                    "錄製遊戲聲",
+                    "音量 0.0 到 4.0。",
+                    &mut a.game,
+                    &mut a.game_gain,
+                ),
+                (
+                    "錄製預設麥克風",
+                    "音量 0.0 到 4.0。",
+                    &mut a.mic,
+                    &mut a.mic_gain,
+                ),
+                (
+                    "錄製 Discord 聲音",
+                    "音量 0.0 到 4.0。Discord 需先開啟；之後才開也會自動接上。",
+                    &mut a.discord,
+                    &mut a.discord_gain,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i > 0 {
+                    ui.separator();
+                }
+                audio_source_field(ui, label, desc, on, gain);
+            }
         });
         ui.card().children(|ui| {
-            gain_field(ui, "遊戲聲音量", "0.0 到 4.0。", &mut a.game_gain);
-            gain_field(ui, "麥克風音量", "0.0 到 4.0。", &mut a.mic_gain);
-            gain_field(
-                ui,
-                "Discord 音量",
-                "0.0 到 4.0。Discord 需先開啟；之後才開也會自動接上。",
-                &mut a.discord_gain,
-            );
             ui.field("AAC 位元率").children(|ui| {
                 ui.segmented(&mut a.kbps).children(|group| {
                     for k in config::AUDIO_KBPS {
@@ -708,9 +800,10 @@ impl Editor {
             if let Some([path]) = ui.file_dialog_result(CLIPS_FOLDER) {
                 self.clips_edit = path.to_string_lossy().into_owned();
             }
-            ui.switch(&mut self.draft.settings.beep, "存檔時播放短嗶聲");
-            ui.switch(&mut self.draft.settings.notify, "存檔時顯示系統匣通知");
-            ui.switch(
+            switch_field(ui, &mut self.draft.settings.beep, "存檔時播放短嗶聲");
+            switch_field(ui, &mut self.draft.settings.notify, "存檔時顯示系統匣通知");
+            switch_field(
+                ui,
                 &mut self.draft.settings.below_normal,
                 "降低程式優先權，讓遊戲優先使用 CPU",
             );
@@ -736,6 +829,7 @@ impl Editor {
                         .iter()
                         .any(|e| e.trim().eq_ignore_ascii_case(&window.exe))
                 }) {
+                    self.page = Page::Games;
                     self.selected = existing;
                     self.show_selected();
                     self.status = format!(
@@ -753,6 +847,7 @@ impl Editor {
                     enabled: true,
                     match_record: MatchRule::starter(),
                 });
+                self.page = Page::Games;
                 self.selected = self.draft.games.len() - 1;
                 self.show_selected();
                 self.status = format!(
@@ -918,34 +1013,30 @@ impl Editor {
                                             .size(18)
                                             .text_color(t.muted_foreground);
                                     }
-                                    ui.column()
-                                        .w_fill()
-                                        .gap(2)
-                                        .overflow_hidden()
-                                        .children(|ui| {
-                                            ui.text(&entry.window.title).font_medium().truncate();
-                                            let tag = if already_added {
-                                                " · 已加入"
-                                            } else if entry.window.minimized {
-                                                " · 最小化"
-                                            } else {
-                                                ""
-                                            };
-                                            let meta = if !entry.window.minimized
-                                                && entry.window.width > 0
-                                                && entry.window.height > 0
-                                            {
-                                                format!(
-                                                    "{} · {}×{}{tag}",
-                                                    entry.window.exe,
-                                                    entry.window.width,
-                                                    entry.window.height
-                                                )
-                                            } else {
-                                                format!("{}{tag}", entry.window.exe)
-                                            };
-                                            ui.text(meta).text_sm().muted().truncate();
-                                        });
+                                    ui.column().w_fill().gap(2).children(|ui| {
+                                        ui.text(&entry.window.title).font_medium().truncate();
+                                        let tag = if already_added {
+                                            " · 已加入"
+                                        } else if entry.window.minimized {
+                                            " · 最小化"
+                                        } else {
+                                            ""
+                                        };
+                                        let meta = if !entry.window.minimized
+                                            && entry.window.width > 0
+                                            && entry.window.height > 0
+                                        {
+                                            format!(
+                                                "{} · {}×{}{tag}",
+                                                entry.window.exe,
+                                                entry.window.width,
+                                                entry.window.height
+                                            )
+                                        } else {
+                                            format!("{}{tag}", entry.window.exe)
+                                        };
+                                        ui.text(meta).text_sm().muted().truncate();
+                                    });
                                 });
                             });
                             if resp.hovered() {
@@ -986,234 +1077,343 @@ impl Editor {
         }
     }
 
+    fn draw_sidebar(&mut self, ui: &mut Ui<'_>) {
+        let compact = self.sidebar_compact;
+        let locked = self.draft.games_locked;
+        let col = ui.column().h_fill().p(8);
+        let col = if compact {
+            col.w(56).gap(4).items_center()
+        } else {
+            col.w(220).gap(2)
+        };
+        col.children(|ui| {
+            if compact {
+                if compact_tile(
+                    ui,
+                    IconName::Sidebar,
+                    "展開側邊欄",
+                    TileStyle::Nav(false),
+                    false,
+                ) {
+                    self.set_sidebar_compact(false);
+                }
+                sidebar_divider(ui, 4);
+                let mut next = None;
+                for (value, label, icon) in SETTINGS_PAGES {
+                    if compact_tile(ui, icon, label, TileStyle::Nav(self.page == value), false) {
+                        next = Some(value);
+                    }
+                }
+                if let Some(page) = next {
+                    self.select_page(page);
+                }
+                sidebar_divider(ui, 4);
+            } else {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .pl(8)
+                    .pr(2)
+                    .pt(4)
+                    .pb(2)
+                    .children(|ui| {
+                        ui.text("設定").text_sm().muted().font_bold();
+                        ui.spacer();
+                        if ui
+                            .button("收合側邊欄")
+                            .icon(IconName::SidebarCollapsed)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("收合側邊欄")
+                            .clicked()
+                        {
+                            self.set_sidebar_compact(true);
+                        }
+                    });
+                let mut page = self.page;
+                for (value, label, icon) in SETTINGS_PAGES {
+                    ui.sidebar_item(&mut page, value, label).icon(icon);
+                }
+                self.select_page(page);
+                sidebar_divider(ui, 6);
+                ui.sidebar_label("遊戲");
+            }
+
+            self.draw_sidebar_games(ui, compact, locked);
+            let col = ui
+                .column()
+                .w_fill()
+                .pt(if compact { 6 } else { 8 })
+                .gap(6)
+                .disabled(locked);
+            let col = if compact { col.items_center() } else { col };
+            col.children(|ui| self.draw_add_game_buttons(ui, compact, true));
+            if compact {
+                let (_, resp) = ui
+                    .row()
+                    .w_fill()
+                    .pt(4)
+                    .center()
+                    .children_with_response(|ui| {
+                        ui.text(APP_VERSION).muted().text_sm().truncate();
+                    });
+                right_tooltip(ui, &resp, APP_VERSION);
+            } else {
+                ui.row().w_fill().px(8).pt(6).children(|ui| {
+                    ui.text(APP_VERSION).muted().text_sm().truncate();
+                });
+            }
+        });
+    }
+
+    fn draw_add_game_buttons(&mut self, ui: &mut Ui<'_>, compact: bool, fill: bool) {
+        let locked = self.draft.games_locked;
+        let add_window = if compact {
+            compact_tile(
+                ui,
+                IconName::Monitor,
+                "選擇視窗新增",
+                TileStyle::Primary,
+                locked,
+            )
+        } else {
+            let b = ui.button("選擇視窗新增").primary().icon(IconName::Monitor);
+            (if fill { b.w_fill() } else { b }).clicked()
+        };
+        if add_window {
+            self.open_window_picker(PickTarget::AddNew);
+        }
+        let add_manual = if compact {
+            compact_tile(ui, IconName::Plus, "手動新增", TileStyle::Outline, locked)
+        } else {
+            let b = ui.button("手動新增").outline().icon(IconName::Plus);
+            (if fill { b.w_fill() } else { b }).clicked()
+        };
+        if add_manual {
+            self.add_manual_game();
+        }
+    }
+
+    fn draw_sidebar_games(&mut self, ui: &mut Ui<'_>, compact: bool, locked: bool) {
+        ui.scroll().w_fill().fill().children(|ui| {
+            if self.draft.games.is_empty() {
+                if !compact {
+                    ui.column().w_fill().px(8).py(6).children(|ui| {
+                        ui.text("尚未加入遊戲").muted().text_sm();
+                    });
+                }
+                return;
+            }
+            if locked {
+                let mut pick = (self.page == Page::Games).then_some(self.selected);
+                for (i, game) in self.draft.games.iter().enumerate() {
+                    if compact {
+                        if compact_game_tile(ui, game, pick == Some(i)) {
+                            pick = Some(i);
+                        }
+                    } else {
+                        ui.sidebar_item(&mut pick, Some(i), game_label(game));
+                    }
+                }
+                if let Some(i) = pick {
+                    self.select_game(i);
+                }
+                return;
+            }
+
+            let selected_id = (self.page == Page::Games)
+                .then(|| self.draft.games.get(self.selected).map(|g| g.id.clone()))
+                .flatten();
+            let mut clicked = None;
+            let moved = ui
+                .reorderable(&mut self.draft.games, |game| game.id.clone())
+                .w_fill()
+                .gap(if compact { 4 } else { 2 })
+                .show(|ui, game, item| {
+                    let on = selected_id.as_deref() == Some(game.id.as_str());
+                    if compact {
+                        draw_compact_game_box(ui, game, on, item.hovered());
+                        right_tooltip(ui, item, game_label(game));
+                    } else {
+                        expanded_game_row(ui, game, on, item.hovered());
+                    }
+                    if item.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                    }
+                    if item.clicked() {
+                        clicked = Some(game.id.clone());
+                    }
+                });
+            if let Some((from, to)) = moved {
+                self.selected = moved_index(self.selected, from, to);
+            }
+            if let Some(id) = clicked {
+                if let Some(i) = self.draft.games.iter().position(|g| g.id == id) {
+                    self.select_game(i);
+                }
+            }
+        });
+    }
+
     fn page_games(&mut self, ui: &mut Ui<'_>) {
+        let title = match self.draft.games.get(self.selected) {
+            Some(g) => match game_title(g) {
+                "" => "遊戲設定".into(),
+                name => name.to_string(),
+            },
+            None => "遊戲與整場錄影".into(),
+        };
         page_title(
             ui,
-            "遊戲與整場錄影",
-            "點「選擇視窗新增」即可直接挑選開啟中的遊戲視窗（免手打 id / 名稱 / exe）；偵測時依清單順序取第一個執行中的項目。",
+            &title,
+            "左側遊戲清單可拖曳調整順序，偵測時依序取第一個執行中的項目。",
         );
         if self.draft.games_locked {
             ui.alert("目前以 --exe 測試模式執行，遊戲清單由命令列決定，此頁僅供檢視。")
                 .warning();
         }
         let locked = self.draft.games_locked;
-        ui.row().gap(16).w_fill().items_start().children(|ui| {
-            ui.card().w(210).children(|ui| {
-                ui.column().w_fill().gap(8).disabled(locked).children(|ui| {
+        if self.draft.games.get(self.selected).is_none() {
+            ui.card().gap(8).children(|ui| {
+                ui.text("尚未加入任何遊戲。").muted();
+                ui.row()
+                    .gap(8)
+                    .disabled(locked)
+                    .children(|ui| self.draw_add_game_buttons(ui, false, false));
+            });
+            return;
+        }
+
+        ui.column().w_fill().gap(12).disabled(locked).children(|ui| {
+            ui.card().children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    let game = &mut self.draft.games[self.selected];
+                    switch_field(ui, &mut game.enabled, "啟用這個遊戲");
+                    ui.spacer();
                     if ui
-                        .button("選擇視窗新增")
-                        .primary()
+                        .button("從開啟的視窗選擇…")
+                        .outline()
                         .icon(IconName::Monitor)
-                        .w_fill()
                         .clicked()
-                        && self.commit_form()
                     {
-                        self.error.clear();
-                        self.picker.open(PickTarget::AddNew);
+                        self.open_window_picker(PickTarget::UpdateSelected);
                     }
-                    ui.row().w_fill().gap(8).children(|ui| {
-                        if ui.button("手動新增").outline().clicked() && self.commit_form() {
-                            let id = unique_game_id(&self.draft.games);
-                            self.draft.games.push(Game {
-                                id,
-                                name: "新遊戲".into(),
-                                exe: vec!["game.exe".into()],
-                                enabled: true,
-                                match_record: MatchRule::starter(),
-                            });
-                            self.error.clear();
-                            self.selected = self.draft.games.len() - 1;
-                            self.show_selected();
-                        }
-                        if ui.button("刪除").outline().clicked() && !self.draft.games.is_empty() {
-                            self.draft.games.remove(self.selected);
-                            self.error.clear();
-                            self.show_selected();
-                        }
-                    });
+                    if ui.button("刪除").danger().icon(IconName::Trash).clicked() {
+                        ui.open_dialog(DELETE_GAME);
+                    }
                 });
-                ui.sidebar_label("清單");
-                if locked {
-                    let mut pick = self.selected;
-                    for (i, game) in self.draft.games.iter().enumerate() {
-                        ui.sidebar_item(&mut pick, i, game_label(game));
-                    }
-                    if pick != self.selected {
-                        self.select_game(pick);
-                    }
-                } else {
-                    let selected_id = self
-                        .draft
-                        .games
-                        .get(self.selected)
-                        .map(|g| g.id.clone())
-                        .unwrap_or_default();
-                    let mut clicked = None;
-                    let moved = ui
-                        .reorderable(&mut self.draft.games, |game| game.id.clone())
-                        .w_fill()
-                        .gap(4)
-                        .show(|ui, game, item| {
-                            let on = game.id == selected_id;
-                            let row = ui.row().w_fill().px(8).py(6).gap(8).rounded_md();
-                            let row = if on { row.bg_muted() } else { row };
-                            row.children(|ui| {
-                                let muted = ui.theme().muted_foreground;
-                                ui.icon(IconName::GripVertical).text_color(muted);
-                                ui.text(game_label(game));
-                            });
-                            if item.clicked() {
-                                clicked = Some(game.id.clone());
-                            }
-                        });
-                    if let Some((from, to)) = moved {
-                        self.selected = moved_index(self.selected, from, to);
-                    }
-                    if let Some(id) = clicked {
-                        if let Some(i) = self.draft.games.iter().position(|g| g.id == id) {
-                            if i != self.selected {
-                                self.select_game(i);
-                            }
-                        }
-                    }
+                {
+                    let game = &mut self.draft.games[self.selected];
+                    text_field(ui, "id", "用於片段檔名。", &mut game.id);
+                    text_field(ui, "名稱", "", &mut game.name);
                 }
+                text_field(ui, "exe 名稱", "逗號分隔，不分大小寫。", &mut self.form.exe);
             });
 
-            ui.column().w_fill().gap(12).disabled(locked).children(|ui| {
-                if self.draft.games.get(self.selected).is_none() {
-                    ui.card().children(|ui| {
-                        ui.text("尚未加入任何遊戲。").muted();
-                    });
-                    return;
-                }
-
-                ui.card().children(|ui| {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        let game = &mut self.draft.games[self.selected];
-                        ui.switch(&mut game.enabled, "啟用這個遊戲");
-                        ui.spacer();
-                        if ui
-                            .button("從開啟的視窗選擇…")
-                            .outline()
-                            .icon(IconName::Monitor)
-                            .clicked()
-                            && self.commit_form()
-                        {
-                            self.error.clear();
-                            self.picker.open(PickTarget::UpdateSelected);
-                        }
-                    });
-                    {
-                        let game = &mut self.draft.games[self.selected];
-                        text_field(ui, "id", "用於片段檔名。", &mut game.id);
-                        text_field(ui, "名稱", "", &mut game.name);
-                    }
-                    text_field(ui, "exe 名稱", "逗號分隔，不分大小寫。", &mut self.form.exe);
-                });
-
-                ui.card().children(|ui| {
-                    let mode = {
-                        let m = &mut self.draft.games[self.selected].match_record;
-                        ui.heading("整場對局錄影");
-                        ui.switch(
-                            &mut m.enabled,
-                            "啟用整場對局錄影（大廳只保留緩衝，對局開始後將整場寫入 clips）",
-                        );
-                        ui.field("最長分鐘數")
-                            .description(
-                                "超過上限仍會自動存檔。預設 40 分鐘（8000 kbps 約每分鐘 60 MB）。",
-                            )
-                            .children(|ui| {
-                                ui.number_input(&mut m.max_minutes, games::MAX_MINUTES_RANGE);
-                            });
-                        ui.field("偵測方式").children(|ui| {
-                            ui.segmented(&mut m.mode).children(|group| {
-                                group.item(MatchMode::Screen, "畫面辨識 (HUD / 文字)");
-                                group.item(MatchMode::Window, "視窗開啟即整場");
-                            });
+            ui.card().children(|ui| {
+                let mode = {
+                    let m = &mut self.draft.games[self.selected].match_record;
+                    ui.heading("整場對局錄影");
+                    switch_field(
+                        ui,
+                        &mut m.enabled,
+                        "啟用整場對局錄影（大廳只保留緩衝，對局開始後將整場寫入 clips）",
+                    );
+                    ui.field("最長分鐘數")
+                        .description(
+                            "超過上限仍會自動存檔。預設 40 分鐘（8000 kbps 約每分鐘 60 MB）。",
+                        )
+                        .children(|ui| {
+                            ui.number_input(&mut m.max_minutes, games::MAX_MINUTES_RANGE);
                         });
-                        m.mode
-                    };
+                    ui.field("偵測方式").children(|ui| {
+                        ui.segmented(&mut m.mode).children(|group| {
+                            group.item(MatchMode::Screen, "畫面辨識 (HUD / 文字)");
+                            group.item(MatchMode::Window, "視窗開啟即整場");
+                        });
+                    });
+                    m.mode
+                };
 
-                    if mode == MatchMode::Window {
-                        ui.text(
-                            "適合大廳與對局分屬不同執行檔的遊戲（例如英雄聯盟 League of Legends.exe）：對局視窗出現即開始寫檔，視窗關閉即存檔，無須設定區域或關鍵字。",
-                        )
-                        .muted()
-                        .text_sm();
-                    } else {
-                        ui.text(
-                            "區域格式為 x0, y0, x1, y1（0~1 畫面比例，1080p/1440p/4K 皆通用）；多組區域用分號「;」分隔，留空則掃描全畫面。",
-                        )
-                        .muted()
-                        .text_sm();
-                        let f = &mut self.form;
-                        for (label, desc, value) in [
-                            (
-                                "血條區域（選填）",
-                                "偵測暗底上的白/紅橫向血條（例如 0.05, 0.90, 0.18, 0.95）。留空則改用下方開局關鍵字。",
-                                &mut f.health_roi,
-                            ),
-                            (
-                                "輔助 HUD 區域（選填）",
-                                "例如右下角武器/技能列（0.80, 0.88, 0.95, 0.95），與血條同時出現才算進入對局。",
-                                &mut f.hud_roi,
-                            ),
-                            (
-                                "開局關鍵字（選填）",
-                                "逗號分隔。未設血條/HUD 區域時必填（例如 BUY PHASE, ROUND 1, 購買階段）。",
-                                &mut f.start_words,
-                            ),
-                            (
-                                "開局辨識區域（選填）",
-                                "多組以分號分隔；留空則掃描全畫面。",
-                                &mut f.start_rois,
-                            ),
-                            (
-                                "大廳關鍵字",
-                                "出現時不開錄；對局中回到大廳則自動存檔（例如 play, 遊玩, 商店）。",
-                                &mut f.lobby_words,
-                            ),
-                            (
-                                "大廳辨識區域（選填）",
-                                "例如頂部選單列 0.20, 0.00, 0.80, 0.12；留空則掃描全畫面。",
-                                &mut f.lobby_rois,
-                            ),
-                            (
-                                "排除模式關鍵字（選填）",
-                                "例如訓練場、靶場（firing range, practice, 訓練場），誤開錄時會自動捨棄暫存檔。",
-                                &mut f.ignore_words,
-                            ),
-                            (
-                                "排除辨識區域（選填）",
-                                "多組以分號分隔；留空則掃描全畫面。",
-                                &mut f.ignore_rois,
-                            ),
-                            (
-                                "觀戰關鍵字（選填）",
-                                "陣亡進入觀戰時繼續錄到結算畫面（例如 spectating, 觀戰中）。",
-                                &mut f.spectate_words,
-                            ),
-                            (
-                                "觀戰辨識區域（選填）",
-                                "多組以分號分隔；留空則掃描全畫面。",
-                                &mut f.spectate_rois,
-                            ),
-                            (
-                                "結算關鍵字",
-                                "出現時結束對局並存檔（例如 victory, defeat, champion, 勝利, 敗北）。",
-                                &mut f.end_words,
-                            ),
-                            (
-                                "結算辨識區域（選填）",
-                                "多組以分號分隔；留空則掃描全畫面。",
-                                &mut f.end_rois,
-                            ),
-                        ] {
-                            text_field(ui, label, desc, value);
-                        }
+                if mode == MatchMode::Window {
+                    ui.text(
+                        "適合大廳與對局分屬不同執行檔的遊戲（例如英雄聯盟 League of Legends.exe）：對局視窗出現即開始寫檔，視窗關閉即存檔，無須設定區域或關鍵字。",
+                    )
+                    .muted()
+                    .text_sm();
+                } else {
+                    ui.text(
+                        "區域格式為 x0, y0, x1, y1（0~1 畫面比例，1080p/1440p/4K 皆通用）；多組區域用分號「;」分隔，留空則掃描全畫面。",
+                    )
+                    .muted()
+                    .text_sm();
+                    let f = &mut self.form;
+                    for (label, desc, value) in [
+                        (
+                            "血條區域（選填）",
+                            "偵測暗底上的白/紅橫向血條（例如 0.05, 0.90, 0.18, 0.95）。留空則改用下方開局關鍵字。",
+                            &mut f.health_roi,
+                        ),
+                        (
+                            "輔助 HUD 區域（選填）",
+                            "例如右下角武器/技能列（0.80, 0.88, 0.95, 0.95），與血條同時出現才算進入對局。",
+                            &mut f.hud_roi,
+                        ),
+                        (
+                            "開局關鍵字（選填）",
+                            "逗號分隔。未設血條/HUD 區域時必填（例如 BUY PHASE, ROUND 1, 購買階段）。",
+                            &mut f.start_words,
+                        ),
+                        (
+                            "開局辨識區域（選填）",
+                            "多組以分號分隔；留空則掃描全畫面。",
+                            &mut f.start_rois,
+                        ),
+                        (
+                            "大廳關鍵字",
+                            "出現時不開錄；對局中回到大廳則自動存檔（例如 play, 遊玩, 商店）。",
+                            &mut f.lobby_words,
+                        ),
+                        (
+                            "大廳辨識區域（選填）",
+                            "例如頂部選單列 0.20, 0.00, 0.80, 0.12；留空則掃描全畫面。",
+                            &mut f.lobby_rois,
+                        ),
+                        (
+                            "排除模式關鍵字（選填）",
+                            "例如訓練場、靶場（firing range, practice, 訓練場），誤開錄時會自動捨棄暫存檔。",
+                            &mut f.ignore_words,
+                        ),
+                        (
+                            "排除辨識區域（選填）",
+                            "多組以分號分隔；留空則掃描全畫面。",
+                            &mut f.ignore_rois,
+                        ),
+                        (
+                            "觀戰關鍵字（選填）",
+                            "陣亡進入觀戰時繼續錄到結算畫面（例如 spectating, 觀戰中）。",
+                            &mut f.spectate_words,
+                        ),
+                        (
+                            "觀戰辨識區域（選填）",
+                            "多組以分號分隔；留空則掃描全畫面。",
+                            &mut f.spectate_rois,
+                        ),
+                        (
+                            "結算關鍵字",
+                            "出現時結束對局並存檔（例如 victory, defeat, champion, 勝利, 敗北）。",
+                            &mut f.end_words,
+                        ),
+                        (
+                            "結算辨識區域（選填）",
+                            "多組以分號分隔；留空則掃描全畫面。",
+                            &mut f.end_rois,
+                        ),
+                    ] {
+                        text_field(ui, label, desc, value);
                     }
-                });
+                }
             });
         });
     }
@@ -1224,6 +1424,23 @@ impl Editor {
             ui.hide_window();
         }
         self.draw_window_picker(ui);
+        let target_name = self
+            .draft
+            .games
+            .get(self.selected)
+            .map(game_title)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("這個遊戲");
+        if ui
+            .alert_dialog(DELETE_GAME, format!("刪除「{target_name}」？"))
+            .description("此項目將從遊戲清單中移除，按下「儲存」後才會寫入設定檔。")
+            .cancel("取消")
+            .confirm("刪除")
+            .danger()
+            .confirmed()
+        {
+            self.delete_selected_game();
+        }
         if self.confirm_close && !ui.is_dialog_open(UNSAVED) {
             ui.open_dialog(UNSAVED);
         }
@@ -1253,17 +1470,8 @@ impl Editor {
         }
 
         ui.row().fill().children(|ui| {
-            ui.column().w(200).h_fill().p(8).gap(2).children(|ui| {
-                ui.sidebar_label("設定");
-                let mut page = self.page;
-                for (value, label, icon) in PAGES {
-                    ui.sidebar_item(&mut page, value, label).icon(icon);
-                }
-                if page != self.page && self.commit_form() {
-                    self.error.clear();
-                    self.page = page;
-                }
-            });
+            self.draw_sidebar(ui);
+            ui.vertical_separator();
             ui.column().fill().children(|ui| {
                 ui.scroll().w_fill().fill().p(20).gap(12).children(|ui| {
                     if !self.font_ok {
@@ -1371,10 +1579,211 @@ fn text_field(ui: &mut Ui<'_>, label: &str, desc: &str, value: &mut String) {
     });
 }
 
-fn gain_field(ui: &mut Ui<'_>, label: &str, desc: &str, value: &mut f32) {
-    ui.field(label).description(desc).children(|ui| {
-        ui.slider(value, config::GAIN_RANGE).step(0.1);
+fn audio_source_field(
+    ui: &mut Ui<'_>,
+    label: &str,
+    desc: &str,
+    enabled: &mut bool,
+    gain: &mut f32,
+) {
+    ui.column().w_fill().gap(8).children(|ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            switch_field(ui, enabled, label);
+            ui.spacer();
+            let readout = ui
+                .text(format!("{:.1}x", *gain))
+                .text_sm()
+                .tabular_nums(true);
+            if *enabled {
+                readout.font_medium();
+            } else {
+                readout.muted();
+            }
+        });
+        ui.row().w_fill().disabled(!*enabled).children(|ui| {
+            ui.slider(gain, config::GAIN_RANGE).step(0.1).w_fill();
+        });
+        if !desc.is_empty() {
+            ui.text(desc).muted().text_sm();
+        }
     });
+}
+
+/// Switch with its Traditional Chinese label optically centered against the 20px track.
+/// CPUI vertically centers text by Latin `cap_height`, which places CJK glyphs slightly
+/// above the pill's visual center when using `Ui::switch`'s built-in label.
+fn switch_field(ui: &mut Ui<'_>, on: &mut bool, label: &str) {
+    let mut toggled = false;
+    let (_, resp) = ui.row().items_center().children_with_response(|ui| {
+        if ui.switch(on, "").aria_label(label).changed() {
+            toggled = true;
+        }
+        // `Ui::switch` keeps its 8px trailing gap even when empty; `pt(2)` shifts the CJK
+        // label down by 1 logical px inside the centered row to align optically with the pill.
+        ui.column().pt(2).children(|ui| {
+            ui.text(label);
+        });
+    });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    if resp.clicked() && !toggled {
+        *on = !*on;
+    }
+}
+
+fn sidebar_divider(ui: &mut Ui<'_>, py: i32) {
+    ui.column().w_fill().py(py).children(|ui| {
+        ui.separator();
+    });
+}
+
+fn right_tooltip(ui: &mut Ui<'_>, resp: &cpui::Response, text: impl std::fmt::Display) {
+    ui.tooltip_with(resp, text)
+        .side(Side::Right)
+        .align(Align::Center);
+}
+
+fn expanded_game_row(ui: &mut Ui<'_>, game: &Game, selected: bool, hovered: bool) {
+    let t = ui.theme();
+    let bg = if selected {
+        t.muted
+    } else if hovered {
+        t.muted.alpha(0.5)
+    } else {
+        t.background.alpha(0.0)
+    };
+    let grip = if selected {
+        t.foreground
+    } else {
+        t.muted_foreground
+    };
+    ui.row()
+        .w_fill()
+        .min_h(t.row_height)
+        .px(8)
+        .gap(8)
+        .items_center()
+        .rounded(t.radius_sm)
+        .bg(bg)
+        .children(|ui| {
+            ui.icon(IconName::GripVertical).size(14).text_color(grip);
+            ui.text(game_label(game)).truncate();
+        });
+}
+
+fn compact_tile(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    tooltip: &str,
+    style: TileStyle,
+    disabled: bool,
+) -> bool {
+    let t = ui.theme();
+    let (bg, fg, hover_bg, active_bg) = match style {
+        TileStyle::Primary => (
+            t.accent,
+            t.accent_foreground,
+            t.accent_hover,
+            t.accent_active,
+        ),
+        TileStyle::Nav(true) => (t.muted, t.foreground, t.muted, t.muted),
+        TileStyle::Nav(false) | TileStyle::Outline => (
+            t.background.alpha(0.0),
+            t.muted_foreground,
+            t.muted.alpha(0.5),
+            t.muted,
+        ),
+    };
+    let mut tile = ui.row().w_fill().h(36).center().rounded(t.radius_sm).bg(bg);
+    if matches!(style, TileStyle::Outline) {
+        tile = tile.border(1, t.border);
+    }
+    tile = if disabled {
+        tile.opacity(t.disabled_opacity)
+    } else {
+        tile.hover(|s| s.bg(hover_bg)).active(|s| s.bg(active_bg))
+    };
+    let (_, resp) = tile.children_with_response(|ui| {
+        ui.icon(icon).size(18).text_color(fg);
+    });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    right_tooltip(ui, &resp, tooltip);
+    resp.clicked()
+}
+
+fn compact_game_box<'u, 'a>(
+    ui: &'u mut Ui<'a>,
+    game: &Game,
+    selected: bool,
+    hovered: bool,
+) -> cpui::Container<'u, 'a> {
+    let t = ui.theme();
+    let bg = if selected {
+        t.muted
+    } else if hovered {
+        t.muted.alpha(0.5)
+    } else {
+        t.surface
+    };
+    let tile = ui
+        .row()
+        .w_fill()
+        .h(36)
+        .center()
+        .rounded(t.radius_sm)
+        .bg(bg)
+        .border(
+            1,
+            if selected {
+                t.accent.alpha(0.7)
+            } else {
+                t.border
+            },
+        );
+    if game.enabled {
+        tile
+    } else {
+        tile.opacity(t.disabled_opacity)
+    }
+}
+
+fn draw_compact_game_box(ui: &mut Ui<'_>, game: &Game, selected: bool, hovered: bool) {
+    let fg = if selected {
+        ui.theme().foreground
+    } else {
+        ui.theme().muted_foreground
+    };
+    compact_game_box(ui, game, selected, hovered).children(|ui| {
+        ui.text(game_initial(game)).font_bold().text_color(fg);
+    });
+}
+
+fn compact_game_tile(ui: &mut Ui<'_>, game: &Game, selected: bool) -> bool {
+    let t = ui.theme();
+    let hover_bg = if selected {
+        t.muted
+    } else {
+        t.muted.alpha(0.5)
+    };
+    let fg = if selected {
+        t.foreground
+    } else {
+        t.muted_foreground
+    };
+    let (_, resp) = compact_game_box(ui, game, selected, false)
+        .hover(|s| s.bg(hover_bg))
+        .active(|s| s.bg(t.muted))
+        .children_with_response(|ui| {
+            ui.text(game_initial(game)).font_bold().text_color(fg);
+        });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    right_tooltip(ui, &resp, game_label(game));
+    resp.clicked()
 }
 
 fn notify_saved() {
@@ -1483,5 +1892,45 @@ mod tests {
         assert!(is_placeholder_id("game"));
         assert!(is_placeholder_id("game2"));
         assert!(!is_placeholder_id("apex"));
+    }
+
+    #[test]
+    fn sidebar_game_selection_and_editing_transitions() {
+        let base = PathBuf::from(".");
+        let draft = Draft {
+            settings: Settings::defaults(&base),
+            games: games::parse(games::DEFAULT).unwrap(),
+            games_locked: false,
+            cli_overrides: false,
+            config_path: base.join("config.toml"),
+            games_path: base.join("games.toml"),
+            base,
+        };
+        let mut editor = Editor::new(draft, true);
+        assert!(editor.page == Page::Video);
+
+        // Selecting a game from the sidebar switches straight to the game page.
+        editor.select_game(0);
+        assert!(editor.page == Page::Games);
+        assert_eq!(editor.selected, 0);
+
+        // Adding a game while on another page switches to Games and selects the new game.
+        editor.page = Page::Audio;
+        editor.add_manual_game();
+        assert!(editor.page == Page::Games);
+        assert_eq!(editor.draft.games.len(), 2);
+        assert_eq!(editor.selected, 1);
+
+        // Deleting the last game clamps selection to the remaining item.
+        editor.delete_selected_game();
+        assert_eq!(editor.draft.games.len(), 1);
+        assert_eq!(editor.selected, 0);
+
+        // Minimal sidebar toggle updates state and game initials format cleanly.
+        editor.set_sidebar_compact(true);
+        assert!(editor.sidebar_compact);
+        editor.set_sidebar_compact(false);
+        assert!(!editor.sidebar_compact);
+        assert_eq!(game_initial(&editor.draft.games[0]), "A");
     }
 }
