@@ -82,7 +82,7 @@ unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
     true.into()
 }
 
-fn each_process_raw(mut visit: impl FnMut(&str, u32, u32)) {
+fn each_process(mut visit: impl FnMut(&str, u32, u32)) {
     // SAFETY: entry is sized correctly and the snapshot handle is closed.
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -106,13 +106,9 @@ fn each_process_raw(mut visit: impl FnMut(&str, u32, u32)) {
     }
 }
 
-fn each_process(mut visit: impl FnMut(&str, u32, u32)) {
-    each_process_raw(|exe, pid, parent| visit(&exe.to_lowercase(), pid, parent));
-}
-
 fn process_names() -> HashMap<u32, String> {
     let mut map = HashMap::new();
-    each_process_raw(|exe, pid, _| {
+    each_process(|exe, pid, _| {
         if !exe.is_empty() {
             map.insert(pid, exe.to_string());
         }
@@ -121,19 +117,19 @@ fn process_names() -> HashMap<u32, String> {
 }
 
 fn process_ids(games: &[Game]) -> Vec<(usize, Vec<u32>)> {
-    let wanted: Vec<(usize, Vec<String>)> = games
+    let wanted: Vec<(usize, &[String])> = games
         .iter()
         .enumerate()
         .filter(|(_, g)| g.enabled)
-        .map(|(i, g)| (i, g.exe.iter().map(|e| e.to_lowercase()).collect()))
+        .map(|(i, g)| (i, g.exe.as_slice()))
         .collect();
     let mut found: Vec<(usize, Vec<u32>)> = Vec::new();
     each_process(|exe, pid, _| {
-        for (i, names) in &wanted {
-            if names.iter().any(|n| n == exe) {
-                match found.iter_mut().find(|f| f.0 == *i) {
+        for &(i, names) in &wanted {
+            if names.iter().any(|n| n.eq_ignore_ascii_case(exe)) {
+                match found.iter_mut().find(|f| f.0 == i) {
                     Some(f) => f.1.push(pid),
-                    None => found.push((*i, vec![pid])),
+                    None => found.push((i, vec![pid])),
                 }
             }
         }
@@ -151,7 +147,7 @@ pub fn discord_pid() -> Option<u32> {
     ];
     let mut procs = Vec::new();
     each_process(|exe, pid, parent| {
-        if EXES.contains(&exe) {
+        if EXES.iter().any(|e| e.eq_ignore_ascii_case(exe)) {
             procs.push((pid, parent));
         }
     });
@@ -192,36 +188,10 @@ pub fn find(games: &[Game]) -> Option<Found> {
     None
 }
 
-fn is_shell_class(class: &str) -> bool {
-    matches!(
-        class,
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "Windows.UI.Core.CoreWindow"
-            | "PopupHost"
-            | "Xaml_WindowedPopupClass"
-    )
-}
-
-fn is_shell_exe(exe: &str) -> bool {
-    let lower = exe.to_lowercase();
-    matches!(
-        lower.as_str(),
-        "textinputhost.exe"
-            | "searchhost.exe"
-            | "startmenuexperiencehost.exe"
-            | "shellexperiencehost.exe"
-            | "lockapp.exe"
-            | "applicationframehost.exe"
-    )
-}
-
 struct UwpLookup<'a> {
     host_pid: u32,
     procs: &'a HashMap<u32, String>,
-    found: Option<(u32, String)>,
+    found: Option<String>,
 }
 
 unsafe extern "system" fn find_uwp_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -232,7 +202,7 @@ unsafe extern "system" fn find_uwp_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid != 0 && pid != state.host_pid {
         if let Some(exe) = state.procs.get(&pid) {
-            state.found = Some((pid, exe.clone()));
+            state.found = Some(exe.clone());
             return false.into();
         }
     }
@@ -250,6 +220,7 @@ struct WindowCandidate {
 
 struct Collect<'a> {
     my_pid: u32,
+    shell_hwnd: HWND,
     procs: &'a HashMap<u32, String>,
     out: Vec<WindowCandidate>,
 }
@@ -261,7 +232,7 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return false.into();
     }
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
+        if hwnd == c.shell_hwnd || !IsWindowVisible(hwnd).as_bool() {
             return true.into();
         }
         let mut pid = 0;
@@ -273,7 +244,7 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
             return true.into();
         }
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+        if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
             return true.into();
         }
         let mut cloaked = 0u32;
@@ -287,15 +258,6 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
             && cloaked != 0
         {
             return true.into();
-        }
-
-        let mut class_buf = [0u16; 128];
-        let class_len = GetClassNameW(hwnd, &mut class_buf);
-        if class_len > 0 {
-            let class = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-            if is_shell_class(&class) {
-                return true.into();
-            }
         }
 
         let mut title_buf = [0u16; 256];
@@ -324,15 +286,10 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 Some(find_uwp_child),
                 LPARAM(&mut lookup as *mut UwpLookup<'_> as isize),
             );
-            if let Some((_, child_exe)) = lookup.found {
-                exe = child_exe;
+            match lookup.found {
+                Some(child_exe) => exe = child_exe,
+                None => return true.into(),
             }
-        }
-        if is_shell_exe(&exe) {
-            return true.into();
-        }
-        if exe.eq_ignore_ascii_case("explorer.exe") && title == "Program Manager" {
-            return true.into();
         }
 
         let minimized = IsIconic(hwnd).as_bool();
@@ -628,10 +585,11 @@ fn capture_icon(hwnd: HWND) -> Option<RgbaImage> {
 /// Enumerate open desktop application windows with thumbnails and icons (like Discord's picker).
 pub fn list_open_windows() -> Vec<OpenWindow> {
     let procs = process_names();
-    // SAFETY: plain query.
-    let my_pid = unsafe { GetCurrentProcessId() };
+    // SAFETY: plain window/process queries.
+    let (my_pid, shell_hwnd) = unsafe { (GetCurrentProcessId(), GetShellWindow()) };
     let mut collect = Collect {
         my_pid,
+        shell_hwnd,
         procs: &procs,
         out: Vec::new(),
     };

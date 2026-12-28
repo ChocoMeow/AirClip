@@ -2,9 +2,20 @@
 //! Pure Rust so the parsing rules are unit tested on any machine.
 
 use serde::Deserialize;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TEXT: &str = include_str!("../config.toml");
+
+pub const HEIGHT_RANGE: RangeInclusive<u32> = 240..=2160;
+pub const FPS_RANGE: RangeInclusive<u32> = 10..=120;
+pub const BITRATE_RANGE: RangeInclusive<u32> = 500..=100_000;
+pub const BUFFER_RANGE: RangeInclusive<u32> = 5..=300;
+pub const GAIN_RANGE: RangeInclusive<f32> = 0.0..=4.0;
+pub const OFFSET_RANGE: RangeInclusive<i64> = -300..=300;
+pub const GPU_PRIO_RANGE: RangeInclusive<i32> = -7..=7;
+pub const AUDIO_KBPS: [u32; 4] = [96, 128, 160, 192];
+pub const HOTKEY_RANGE: RangeInclusive<u32> = 1..=12;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioCfg {
@@ -248,24 +259,25 @@ pub fn parse_key(s: &str) -> Option<u32> {
         return Some(0);
     }
     let n: u32 = s.strip_prefix(['F', 'f'])?.parse().ok()?;
-    (1..=12).contains(&n).then_some(n)
+    HOTKEY_RANGE.contains(&n).then_some(n)
 }
 
-/// Apply `value` if it passes `ok`, otherwise keep the default and say so.
-fn take<T: Copy + std::fmt::Display>(
+/// Apply `value` if it falls within `range`, otherwise keep the default and warn.
+fn take_range<T: Copy + PartialOrd + std::fmt::Display>(
     target: &mut T,
     value: Option<T>,
     name: &str,
-    ok: impl Fn(T) -> bool,
-    range: &str,
+    range: RangeInclusive<T>,
     warn: &mut Vec<String>,
 ) {
     if let Some(v) = value {
-        if ok(v) {
+        if range.contains(&v) {
             *target = v;
         } else {
             warn.push(format!(
-                "config.toml: {name} = {v} is not valid ({range}); using {target}"
+                "config.toml: {name} = {v} is not valid ({}-{}); using {target}",
+                range.start(),
+                range.end()
             ));
         }
     }
@@ -286,108 +298,74 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
         }
     };
     let c = &mut s.cfg;
-    take(
+    take_range(
         &mut c.height,
         f.video.height,
         "height",
-        |v| (240..=2160).contains(&v),
-        "240-2160",
+        HEIGHT_RANGE,
         &mut warn,
     );
-    take(
-        &mut c.fps,
-        f.video.fps,
-        "fps",
-        |v| (10..=120).contains(&v),
-        "10-120",
-        &mut warn,
-    );
-    take(
+    take_range(&mut c.fps, f.video.fps, "fps", FPS_RANGE, &mut warn);
+    take_range(
         &mut c.bitrate_kbps,
         f.video.bitrate_kbps,
         "bitrate_kbps",
-        |v| (500..=100_000).contains(&v),
-        "500-100000",
+        BITRATE_RANGE,
         &mut warn,
     );
-    take(
+    take_range(
         &mut c.buffer_secs,
         f.video.buffer_secs,
         "buffer_secs",
-        |v| (5..=300).contains(&v),
-        "5-300",
+        BUFFER_RANGE,
         &mut warn,
     );
-    take(
-        &mut c.audio.game,
-        f.audio.game,
-        "game",
-        |_| true,
-        "",
-        &mut warn,
-    );
-    take(
-        &mut c.audio.mic,
-        f.audio.mic,
-        "mic",
-        |_| true,
-        "",
-        &mut warn,
-    );
-    take(
-        &mut c.audio.discord,
-        f.audio.discord,
-        "discord",
-        |_| true,
-        "",
-        &mut warn,
-    );
-    take(
+    c.audio.game = f.audio.game.unwrap_or(c.audio.game);
+    c.audio.mic = f.audio.mic.unwrap_or(c.audio.mic);
+    c.audio.discord = f.audio.discord.unwrap_or(c.audio.discord);
+    take_range(
         &mut c.audio.game_gain,
         f.audio.game_gain,
         "game_gain",
-        |v| (0.0..=4.0).contains(&v),
-        "0.0-4.0",
+        GAIN_RANGE,
         &mut warn,
     );
-    take(
+    take_range(
         &mut c.audio.mic_gain,
         f.audio.mic_gain,
         "mic_gain",
-        |v| (0.0..=4.0).contains(&v),
-        "0.0-4.0",
+        GAIN_RANGE,
         &mut warn,
     );
-    take(
+    take_range(
         &mut c.audio.discord_gain,
         f.audio.discord_gain,
         "discord_gain",
-        |v| (0.0..=4.0).contains(&v),
-        "0.0-4.0",
+        GAIN_RANGE,
         &mut warn,
     );
-    take(
-        &mut c.audio.kbps,
-        f.audio.kbps,
-        "kbps",
-        |v| [96, 128, 160, 192].contains(&v),
-        "96, 128, 160 or 192",
-        &mut warn,
-    );
-    take(
+    if let Some(v) = f.audio.kbps {
+        if AUDIO_KBPS.contains(&v) {
+            c.audio.kbps = v;
+        } else {
+            warn.push(format!(
+                "config.toml: kbps = {v} is not valid (96, 128, 160 or 192); using {}",
+                c.audio.kbps
+            ));
+        }
+    }
+    take_range(
         &mut c.audio.offset_ms,
         f.audio.offset_ms,
         "offset_ms",
-        |v| (-300..=300).contains(&v),
-        "-300 to 300",
+        OFFSET_RANGE,
         &mut warn,
     );
-    take(
+    take_range(
         &mut c.gpu_prio,
         f.behaviour.gpu_priority,
         "gpu_priority",
-        |v| (-7..=7).contains(&v),
-        "-7 to 7",
+        GPU_PRIO_RANGE,
         &mut warn,
     );
     for (name, text, target, allow_empty) in [
@@ -412,30 +390,9 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
         );
         s.quit_key = 0;
     }
-    take(
-        &mut s.beep,
-        f.behaviour.beep_on_save,
-        "beep_on_save",
-        |_| true,
-        "",
-        &mut warn,
-    );
-    take(
-        &mut s.notify,
-        f.behaviour.notify_on_save,
-        "notify_on_save",
-        |_| true,
-        "",
-        &mut warn,
-    );
-    take(
-        &mut s.below_normal,
-        f.behaviour.below_normal_priority,
-        "below_normal_priority",
-        |_| true,
-        "",
-        &mut warn,
-    );
+    s.beep = f.behaviour.beep_on_save.unwrap_or(s.beep);
+    s.notify = f.behaviour.notify_on_save.unwrap_or(s.notify);
+    s.below_normal = f.behaviour.below_normal_priority.unwrap_or(s.below_normal);
     if let Some(d) = f.behaviour.clips_dir {
         s.clips_dir = resolve_clips_dir(&d, base);
     }
@@ -446,35 +403,35 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
 pub fn check(s: &Settings) -> Option<String> {
     let c = &s.cfg;
     let bad = |name: &str, range: &str| Some(format!("{name} must be {range}"));
-    if !(240..=2160).contains(&c.height) {
+    if !HEIGHT_RANGE.contains(&c.height) {
         return bad("height", "240-2160");
     }
-    if !(10..=120).contains(&c.fps) {
+    if !FPS_RANGE.contains(&c.fps) {
         return bad("fps", "10-120");
     }
-    if !(500..=100_000).contains(&c.bitrate_kbps) {
+    if !BITRATE_RANGE.contains(&c.bitrate_kbps) {
         return bad("bitrate", "500-100000 kbps");
     }
-    if !(5..=300).contains(&c.buffer_secs) {
+    if !BUFFER_RANGE.contains(&c.buffer_secs) {
         return bad("buffer", "5-300 seconds");
     }
-    if ![96, 128, 160, 192].contains(&c.audio.kbps) {
+    if !AUDIO_KBPS.contains(&c.audio.kbps) {
         return bad("audio kbps", "96, 128, 160 or 192");
     }
-    if !(0.0..=4.0).contains(&c.audio.game_gain)
-        || !(0.0..=4.0).contains(&c.audio.mic_gain)
-        || !(0.0..=4.0).contains(&c.audio.discord_gain)
+    if ![c.audio.game_gain, c.audio.mic_gain, c.audio.discord_gain]
+        .iter()
+        .all(|g| GAIN_RANGE.contains(g))
     {
         return bad("gain", "0.0-4.0");
     }
-    if !(-300..=300).contains(&c.audio.offset_ms) {
+    if !OFFSET_RANGE.contains(&c.audio.offset_ms) {
         return bad("audio offset", "-300 to 300 ms");
     }
-    if !(-7..=7).contains(&c.gpu_prio) {
+    if !GPU_PRIO_RANGE.contains(&c.gpu_prio) {
         return bad("gpu priority", "-7 to 7");
     }
-    if !(1..=12).contains(&s.save_key)
-        || s.quit_key > 12
+    if !HOTKEY_RANGE.contains(&s.save_key)
+        || s.quit_key > *HOTKEY_RANGE.end()
         || (s.quit_key != 0 && s.quit_key == s.save_key)
     {
         return bad("hotkeys", "F1-F12 and different from each other");

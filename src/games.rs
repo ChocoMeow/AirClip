@@ -4,9 +4,11 @@
 use crate::config::toml_string;
 use crate::match_detect::{MatchMode, MatchRule, Roi};
 use serde::Deserialize;
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 pub const DEFAULT: &str = include_str!("../games.toml");
+pub const MAX_MINUTES_RANGE: RangeInclusive<u32> = 5..=180;
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Game {
@@ -64,8 +66,12 @@ pub fn check(games: &[Game]) -> Option<String> {
             return Some(format!("已啟用的遊戲「{name}」至少需要一個 exe 名稱"));
         }
         let m = &g.match_record;
-        if !(5..=180).contains(&m.max_minutes) {
-            return Some(format!("遊戲「{name}」的最長分鐘數必須在 5 到 180 之間"));
+        if !MAX_MINUTES_RANGE.contains(&m.max_minutes) {
+            return Some(format!(
+                "遊戲「{name}」的最長分鐘數必須在 {} 到 {} 之間",
+                MAX_MINUTES_RANGE.start(),
+                MAX_MINUTES_RANGE.end()
+            ));
         }
         for roi in m
             .health_roi

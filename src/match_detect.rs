@@ -336,23 +336,34 @@ fn ocr_roi_until(frame: &SampleFrame, roi: Roi, stop_if: impl Fn(&str) -> bool) 
     read_text_until(&crop, stop_if).unwrap_or_default()
 }
 
-fn scan_rois(
+fn scan_rois(frame: &SampleFrame, rois: &[Roi], words: &[String]) -> bool {
+    !words.is_empty()
+        && effective_rois(rois)
+            .iter()
+            .any(|&roi| has_any(&ocr_roi_until(frame, roi, |t| has_any(t, words)), words))
+}
+
+/// Scan `rois` for `primary` and `secondary` keywords, short-circuiting on the first hit.
+fn scan_pair(
     frame: &SampleFrame,
     rois: &[Roi],
-    words: &[String],
-    mut extra_check: impl FnMut(&str) -> bool,
-) -> bool {
-    if words.is_empty() {
-        return false;
+    primary: &[String],
+    secondary: &[String],
+    stop_on_secondary: bool,
+) -> (bool, bool) {
+    if primary.is_empty() {
+        return (false, false);
     }
+    let (mut hit_a, mut hit_b) = (false, false);
     for &roi in effective_rois(rois) {
-        let text = ocr_roi_until(frame, roi, |t| has_any(t, words));
-        let _ = extra_check(&text);
-        if has_any(&text, words) {
-            return true;
+        let text = ocr_roi_until(frame, roi, |t| has_any(t, primary) || has_any(t, secondary));
+        hit_a |= has_any(&text, primary);
+        hit_b |= has_any(&text, secondary);
+        if hit_a || (stop_on_secondary && hit_b) {
+            break;
         }
     }
-    false
+    (hit_a, hit_b)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,100 +392,79 @@ pub fn probe_frame(
     match need {
         OcrNeed::None => {}
         OcrNeed::Lobby => {
-            probe.lobby_menu = scan_rois(frame, &rule.lobby_rois, &rule.lobby_words, |_| false);
+            probe.lobby_menu = scan_rois(frame, &rule.lobby_rois, &rule.lobby_words);
         }
         OcrNeed::LobbyAndIgnore => {
-            if !rule.ignore_words.is_empty() {
-                for &roi in effective_rois(&rule.ignore_rois) {
-                    let text = ocr_roi_until(frame, roi, |t| {
-                        has_any(t, &rule.ignore_words) || has_any(t, &rule.lobby_words)
-                    });
-                    probe.ignore_mode |= has_any(&text, &rule.ignore_words);
-                    probe.lobby_menu |= has_any(&text, &rule.lobby_words);
-                    if probe.ignore_mode || probe.lobby_menu {
-                        break;
-                    }
-                }
-            }
-            if !probe.ignore_mode && !probe.lobby_menu && !rule.lobby_words.is_empty() {
-                for &roi in effective_rois(&rule.lobby_rois) {
-                    let text = ocr_roi_until(frame, roi, |t| {
-                        has_any(t, &rule.lobby_words) || has_any(t, &rule.ignore_words)
-                    });
-                    probe.ignore_mode |= has_any(&text, &rule.ignore_words);
-                    probe.lobby_menu |= has_any(&text, &rule.lobby_words);
-                    if probe.ignore_mode || probe.lobby_menu {
-                        break;
-                    }
-                }
+            let (ign, lob) = scan_pair(
+                frame,
+                &rule.ignore_rois,
+                &rule.ignore_words,
+                &rule.lobby_words,
+                true,
+            );
+            (probe.ignore_mode, probe.lobby_menu) = (ign, lob);
+            if !probe.ignore_mode && !probe.lobby_menu {
+                let (lob, ign) = scan_pair(
+                    frame,
+                    &rule.lobby_rois,
+                    &rule.lobby_words,
+                    &rule.ignore_words,
+                    true,
+                );
+                (probe.lobby_menu, probe.ignore_mode) = (lob, ign);
             }
             if !probe.ignore_mode && !probe.lobby_menu && !rule.start_words.is_empty() {
-                probe.start_text = scan_rois(frame, &rule.start_rois, &rule.start_words, |_| false);
+                probe.start_text = scan_rois(frame, &rule.start_rois, &rule.start_words);
             }
         }
         OcrNeed::AfterHudGone => {
-            if !rule.lobby_words.is_empty() {
-                for &roi in effective_rois(&rule.lobby_rois) {
-                    let text = ocr_roi_until(frame, roi, |t| {
-                        has_any(t, &rule.lobby_words) || has_any(t, &rule.end_words)
-                    });
-                    if has_any(&text, &rule.lobby_words) {
-                        probe.lobby_menu = true;
-                        return probe;
-                    }
-                    if has_any(&text, &rule.end_words) {
-                        probe.match_end = true;
-                        return probe;
-                    }
-                }
+            let (lob, end) = scan_pair(
+                frame,
+                &rule.lobby_rois,
+                &rule.lobby_words,
+                &rule.end_words,
+                true,
+            );
+            if lob || end {
+                (probe.lobby_menu, probe.match_end) = (lob, end);
+                return probe;
             }
-            if !rule.end_words.is_empty() {
-                for &roi in effective_rois(&rule.end_rois) {
-                    let text = ocr_roi_until(frame, roi, |t| {
-                        has_any(t, &rule.end_words) || has_any(t, &rule.spectate_words)
-                    });
-                    if has_any(&text, &rule.end_words) {
-                        probe.match_end = true;
-                        return probe;
-                    }
-                    if has_any(&text, &rule.spectate_words) {
-                        probe.spectating = true;
-                    }
-                }
+            let (end, spec) = scan_pair(
+                frame,
+                &rule.end_rois,
+                &rule.end_words,
+                &rule.spectate_words,
+                false,
+            );
+            if end {
+                probe.match_end = true;
+                return probe;
             }
-            if !probe.spectating && !rule.spectate_words.is_empty() {
-                for &roi in effective_rois(&rule.spectate_rois) {
-                    let text = ocr_roi_until(frame, roi, |t| {
-                        has_any(t, &rule.end_words) || has_any(t, &rule.spectate_words)
-                    });
-                    if has_any(&text, &rule.end_words) {
-                        probe.match_end = true;
-                        return probe;
-                    }
-                    if has_any(&text, &rule.spectate_words) {
-                        probe.spectating = true;
-                        break;
-                    }
-                }
+            probe.spectating = spec;
+            if !probe.spectating {
+                let (spec, end) = scan_pair(
+                    frame,
+                    &rule.spectate_rois,
+                    &rule.spectate_words,
+                    &rule.end_words,
+                    true,
+                );
+                (probe.spectating, probe.match_end) = (spec, end);
             }
         }
         OcrNeed::SpectatingEnd => {
-            if !rule.lobby_words.is_empty() {
-                for &roi in effective_rois(&rule.lobby_rois) {
-                    let text = ocr_roi_until(frame, roi, |t| {
-                        has_any(t, &rule.lobby_words) || has_any(t, &rule.end_words)
-                    });
-                    if has_any(&text, &rule.lobby_words) {
-                        probe.lobby_menu = true;
-                        return probe;
-                    }
-                    if has_any(&text, &rule.end_words) {
-                        probe.match_end = true;
-                        return probe;
-                    }
-                }
+            let (lob, end) = scan_pair(
+                frame,
+                &rule.lobby_rois,
+                &rule.lobby_words,
+                &rule.end_words,
+                true,
+            );
+            if lob || end {
+                (probe.lobby_menu, probe.match_end) = (lob, end);
+                return probe;
             }
-            probe.match_end = scan_rois(frame, &rule.end_rois, &rule.end_words, |_| false);
+            probe.match_end = scan_rois(frame, &rule.end_rois, &rule.end_words);
         }
     }
     probe

@@ -604,23 +604,24 @@ impl Editor {
             ui.field("輸出高度")
                 .description("540 較省資源，1080 較清晰。")
                 .children(|ui| {
-                    ui.number_input(&mut c.height, 240..=2160).step(10);
+                    ui.number_input(&mut c.height, config::HEIGHT_RANGE)
+                        .step(10);
                 });
             ui.field("FPS")
                 .description("建議 30 或 60。")
                 .children(|ui| {
-                    ui.number_input(&mut c.fps, 10..=120);
+                    ui.number_input(&mut c.fps, config::FPS_RANGE);
                 });
             ui.field("位元率 (kbps)")
                 .description("720p60 約 6000–10000；540p30 約 3000–4000。")
                 .children(|ui| {
-                    ui.number_input(&mut c.bitrate_kbps, 500..=100_000)
+                    ui.number_input(&mut c.bitrate_kbps, config::BITRATE_RANGE)
                         .step(100);
                 });
             ui.field("緩衝秒數")
                 .description("保留在記憶體中的秒數。")
                 .children(|ui| {
-                    ui.number_input(&mut c.buffer_secs, 5..=300);
+                    ui.number_input(&mut c.buffer_secs, config::BUFFER_RANGE);
                 });
         });
     }
@@ -631,50 +632,41 @@ impl Editor {
             "音訊",
             "預設只錄遊戲聲與麥克風。開啟 Discord 後會另外收 Discord 的聲音。",
         );
-        ui.card().children(|ui| {
-            ui.switch(&mut self.draft.settings.cfg.audio.game, "錄製遊戲聲");
-            ui.switch(&mut self.draft.settings.cfg.audio.mic, "錄製預設麥克風");
-            ui.switch(
-                &mut self.draft.settings.cfg.audio.discord,
-                "錄製 Discord 聲音",
-            );
-        });
         let a = &mut self.draft.settings.cfg.audio;
         ui.card().children(|ui| {
-            ui.field("遊戲聲音量")
-                .description("0.0 到 4.0。")
-                .children(|ui| {
-                    ui.slider(&mut a.game_gain, 0.0..=4.0).step(0.1);
-                });
-            ui.field("麥克風音量")
-                .description("0.0 到 4.0。")
-                .children(|ui| {
-                    ui.slider(&mut a.mic_gain, 0.0..=4.0).step(0.1);
-                });
-            ui.field("Discord 音量")
-                .description("0.0 到 4.0。Discord 需先開啟；之後才開也會自動接上。")
-                .children(|ui| {
-                    ui.slider(&mut a.discord_gain, 0.0..=4.0).step(0.1);
-                });
+            ui.switch(&mut a.game, "錄製遊戲聲");
+            ui.switch(&mut a.mic, "錄製預設麥克風");
+            ui.switch(&mut a.discord, "錄製 Discord 聲音");
+        });
+        ui.card().children(|ui| {
+            gain_field(ui, "遊戲聲音量", "0.0 到 4.0。", &mut a.game_gain);
+            gain_field(ui, "麥克風音量", "0.0 到 4.0。", &mut a.mic_gain);
+            gain_field(
+                ui,
+                "Discord 音量",
+                "0.0 到 4.0。Discord 需先開啟；之後才開也會自動接上。",
+                &mut a.discord_gain,
+            );
             ui.field("AAC 位元率").children(|ui| {
                 ui.segmented(&mut a.kbps).children(|group| {
-                    group.item(96, "96");
-                    group.item(128, "128");
-                    group.item(160, "160");
-                    group.item(192, "192");
+                    for k in config::AUDIO_KBPS {
+                        group.item(k, k.to_string());
+                    }
                 });
             });
             ui.field("影音偏移 (ms)")
                 .description("正值會延後聲音，用來修正固定的影音偏差。")
                 .children(|ui| {
-                    ui.number_input(&mut a.offset_ms, -300..=300);
+                    ui.number_input(&mut a.offset_ms, config::OFFSET_RANGE);
                 });
         });
     }
 
     fn page_hotkeys(&mut self, ui: &mut Ui<'_>) {
         page_title(ui, "熱鍵", "僅支援 F1 到 F12。存檔鍵不可空白。");
-        let save_keys: Vec<(u32, String)> = (1..=12).map(|n| (n, config::key_name(n))).collect();
+        let save_keys: Vec<(u32, String)> = config::HOTKEY_RANGE
+            .map(|n| (n, config::key_name(n)))
+            .collect();
         let mut quit_keys = vec![(0, "（無）".into())];
         quit_keys.extend(save_keys.iter().cloned());
         ui.card().children(|ui| {
@@ -727,7 +719,10 @@ impl Editor {
             ui.field("GPU 優先權")
                 .description("-7 到 7，預設 0（Windows 預設）。負值代表讓遊戲優先使用 GPU。")
                 .children(|ui| {
-                    ui.number_input(&mut self.draft.settings.cfg.gpu_prio, -7..=7);
+                    ui.number_input(
+                        &mut self.draft.settings.cfg.gpu_prio,
+                        config::GPU_PRIO_RANGE,
+                    );
                 });
         });
     }
@@ -830,14 +825,8 @@ impl Editor {
 
                 ui.scroll().w_fill().fill().children(|ui| {
                     if self.picker.loading && self.picker.entries.is_empty() {
-                        ui.grid_cols(3).gap(12).children(|ui| {
-                            for _ in 0..6 {
-                                ui.card().p(8).gap(8).children(|ui| {
-                                    ui.skeleton().w_fill().h(112).rounded_md();
-                                    ui.skeleton().w(140);
-                                    ui.skeleton().w(100);
-                                });
-                            }
+                        ui.card().w_fill().p(24).items_center().children(|ui| {
+                            ui.text("正在掃描開啟中的視窗…").muted();
                         });
                         return;
                     }
@@ -863,8 +852,6 @@ impl Editor {
                             .gap(8)
                             .items_center()
                             .children(|ui| {
-                                let muted = ui.theme().muted_foreground;
-                                ui.icon(IconName::Monitor).size(32).text_color(muted);
                                 ui.text(if query.is_empty() {
                                     "找不到開啟中的應用程式視窗"
                                 } else {
@@ -903,38 +890,24 @@ impl Editor {
                                 .hover(|s| s.border(1, t.accent).bg(t.muted.alpha(0.35)))
                                 .active(|s| s.bg(t.muted));
                             let (_, resp) = card.children_with_response(|ui| {
-                                ui.stack()
+                                ui.column()
                                     .w_fill()
                                     .h(112)
                                     .rounded_md()
                                     .bg(t.muted)
                                     .overflow_hidden()
+                                    .center()
                                     .children(|ui| {
-                                        ui.column().fill().center().children(|ui| {
-                                            if let Some(thumb) = &entry.thumbnail {
-                                                let (bw, bh) = thumb.size();
-                                                let (dw, dh) = detect::fit_size(bw, bh, 196, 112);
-                                                ui.image(thumb).size(dw as f32, dh as f32);
-                                            } else if let Some(icon) = &entry.icon {
-                                                ui.image(icon).size(40, 40);
-                                            } else {
-                                                ui.icon(IconName::Monitor)
-                                                    .size(32)
-                                                    .text_color(t.muted_foreground);
-                                            }
-                                        });
-                                        if already_added {
-                                            ui.row().p(6).self_start().justify_self_end().children(
-                                                |ui| {
-                                                    ui.badge("已加入").primary();
-                                                },
-                                            );
-                                        } else if entry.window.minimized {
-                                            ui.row().p(6).self_start().justify_self_end().children(
-                                                |ui| {
-                                                    ui.badge("最小化");
-                                                },
-                                            );
+                                        if let Some(thumb) = &entry.thumbnail {
+                                            let (bw, bh) = thumb.size();
+                                            let (dw, dh) = detect::fit_size(bw, bh, 196, 112);
+                                            ui.image(thumb).size(dw as f32, dh as f32);
+                                        } else if let Some(icon) = &entry.icon {
+                                            ui.image(icon).size(40, 40);
+                                        } else {
+                                            ui.icon(IconName::Monitor)
+                                                .size(32)
+                                                .text_color(t.muted_foreground);
                                         }
                                     });
                                 ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -951,19 +924,25 @@ impl Editor {
                                         .overflow_hidden()
                                         .children(|ui| {
                                             ui.text(&entry.window.title).font_medium().truncate();
-                                            let meta = if entry.window.minimized {
-                                                format!("{} · 最小化", entry.window.exe)
-                                            } else if entry.window.width > 0
+                                            let tag = if already_added {
+                                                " · 已加入"
+                                            } else if entry.window.minimized {
+                                                " · 最小化"
+                                            } else {
+                                                ""
+                                            };
+                                            let meta = if !entry.window.minimized
+                                                && entry.window.width > 0
                                                 && entry.window.height > 0
                                             {
                                                 format!(
-                                                    "{} · {}×{}",
+                                                    "{} · {}×{}{tag}",
                                                     entry.window.exe,
                                                     entry.window.width,
                                                     entry.window.height
                                                 )
                                             } else {
-                                                entry.window.exe.clone()
+                                                format!("{}{tag}", entry.window.exe)
                                             };
                                             ui.text(meta).text_sm().muted().truncate();
                                         });
@@ -1126,18 +1105,10 @@ impl Editor {
                     });
                     {
                         let game = &mut self.draft.games[self.selected];
-                        ui.field("id").description("用於片段檔名。").children(|ui| {
-                            ui.text_input(&mut game.id);
-                        });
-                        ui.field("名稱").children(|ui| {
-                            ui.text_input(&mut game.name);
-                        });
+                        text_field(ui, "id", "用於片段檔名。", &mut game.id);
+                        text_field(ui, "名稱", "", &mut game.name);
                     }
-                    ui.field("exe 名稱")
-                        .description("逗號分隔，不分大小寫。")
-                        .children(|ui| {
-                            ui.text_input(&mut self.form.exe);
-                        });
+                    text_field(ui, "exe 名稱", "逗號分隔，不分大小寫。", &mut self.form.exe);
                 });
 
                 ui.card().children(|ui| {
@@ -1153,7 +1124,7 @@ impl Editor {
                                 "超過上限仍會自動存檔。預設 40 分鐘（8000 kbps 約每分鐘 60 MB）。",
                             )
                             .children(|ui| {
-                                ui.number_input(&mut m.max_minutes, 5..=180);
+                                ui.number_input(&mut m.max_minutes, games::MAX_MINUTES_RANGE);
                             });
                         ui.field("偵測方式").children(|ui| {
                             ui.segmented(&mut m.mode).children(|group| {
@@ -1176,80 +1147,71 @@ impl Editor {
                         )
                         .muted()
                         .text_sm();
-                        ui.field("血條區域（選填）")
-                            .description(
+                        let f = &mut self.form;
+                        for (label, desc, value) in [
+                            (
+                                "血條區域（選填）",
                                 "偵測暗底上的白/紅橫向血條（例如 0.05, 0.90, 0.18, 0.95）。留空則改用下方開局關鍵字。",
-                            )
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.health_roi);
-                            });
-                        ui.field("輔助 HUD 區域（選填）")
-                            .description(
+                                &mut f.health_roi,
+                            ),
+                            (
+                                "輔助 HUD 區域（選填）",
                                 "例如右下角武器/技能列（0.80, 0.88, 0.95, 0.95），與血條同時出現才算進入對局。",
-                            )
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.hud_roi);
-                            });
-                        ui.field("開局關鍵字（選填）")
-                            .description(
+                                &mut f.hud_roi,
+                            ),
+                            (
+                                "開局關鍵字（選填）",
                                 "逗號分隔。未設血條/HUD 區域時必填（例如 BUY PHASE, ROUND 1, 購買階段）。",
-                            )
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.start_words);
-                            });
-                        ui.field("開局辨識區域（選填）")
-                            .description("多組以分號分隔；留空則掃描全畫面。")
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.start_rois);
-                            });
-                        ui.field("大廳關鍵字")
-                            .description(
+                                &mut f.start_words,
+                            ),
+                            (
+                                "開局辨識區域（選填）",
+                                "多組以分號分隔；留空則掃描全畫面。",
+                                &mut f.start_rois,
+                            ),
+                            (
+                                "大廳關鍵字",
                                 "出現時不開錄；對局中回到大廳則自動存檔（例如 play, 遊玩, 商店）。",
-                            )
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.lobby_words);
-                            });
-                        ui.field("大廳辨識區域（選填）")
-                            .description("例如頂部選單列 0.20, 0.00, 0.80, 0.12；留空則掃描全畫面。")
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.lobby_rois);
-                            });
-                        ui.field("排除模式關鍵字（選填）")
-                            .description(
+                                &mut f.lobby_words,
+                            ),
+                            (
+                                "大廳辨識區域（選填）",
+                                "例如頂部選單列 0.20, 0.00, 0.80, 0.12；留空則掃描全畫面。",
+                                &mut f.lobby_rois,
+                            ),
+                            (
+                                "排除模式關鍵字（選填）",
                                 "例如訓練場、靶場（firing range, practice, 訓練場），誤開錄時會自動捨棄暫存檔。",
-                            )
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.ignore_words);
-                            });
-                        ui.field("排除辨識區域（選填）")
-                            .description("多組以分號分隔；留空則掃描全畫面。")
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.ignore_rois);
-                            });
-                        ui.field("觀戰關鍵字（選填）")
-                            .description(
+                                &mut f.ignore_words,
+                            ),
+                            (
+                                "排除辨識區域（選填）",
+                                "多組以分號分隔；留空則掃描全畫面。",
+                                &mut f.ignore_rois,
+                            ),
+                            (
+                                "觀戰關鍵字（選填）",
                                 "陣亡進入觀戰時繼續錄到結算畫面（例如 spectating, 觀戰中）。",
-                            )
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.spectate_words);
-                            });
-                        ui.field("觀戰辨識區域（選填）")
-                            .description("多組以分號分隔；留空則掃描全畫面。")
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.spectate_rois);
-                            });
-                        ui.field("結算關鍵字")
-                            .description(
+                                &mut f.spectate_words,
+                            ),
+                            (
+                                "觀戰辨識區域（選填）",
+                                "多組以分號分隔；留空則掃描全畫面。",
+                                &mut f.spectate_rois,
+                            ),
+                            (
+                                "結算關鍵字",
                                 "出現時結束對局並存檔（例如 victory, defeat, champion, 勝利, 敗北）。",
-                            )
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.end_words);
-                            });
-                        ui.field("結算辨識區域（選填）")
-                            .description("多組以分號分隔；留空則掃描全畫面。")
-                            .children(|ui| {
-                                ui.text_input(&mut self.form.end_rois);
-                            });
+                                &mut f.end_words,
+                            ),
+                            (
+                                "結算辨識區域（選填）",
+                                "多組以分號分隔；留空則掃描全畫面。",
+                                &mut f.end_rois,
+                            ),
+                        ] {
+                            text_field(ui, label, desc, value);
+                        }
                     }
                 });
             });
@@ -1395,6 +1357,24 @@ fn page_title(ui: &mut Ui<'_>, title: &str, desc: &str) {
     if !desc.is_empty() {
         ui.text(desc).muted();
     }
+}
+
+fn text_field(ui: &mut Ui<'_>, label: &str, desc: &str, value: &mut String) {
+    let field = ui.field(label);
+    let field = if desc.is_empty() {
+        field
+    } else {
+        field.description(desc)
+    };
+    field.children(|ui| {
+        ui.text_input(value);
+    });
+}
+
+fn gain_field(ui: &mut Ui<'_>, label: &str, desc: &str, value: &mut f32) {
+    ui.field(label).description(desc).children(|ui| {
+        ui.slider(value, config::GAIN_RANGE).step(0.1);
+    });
 }
 
 fn notify_saved() {

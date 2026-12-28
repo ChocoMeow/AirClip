@@ -91,9 +91,15 @@ fn no_frames_report(label: &str, stats: &Stats, hwnd: Option<isize>) -> String {
                     GetForegroundWindow() == w,
                 )
             };
-            format!(
-                "[{label}] NO FRAMES, last frame {frame_age}: window minimized={min} visible={vis} in foreground={fg}. The buffer is not updating; F9 would save the old footage."
-            )
+            if !fg {
+                format!(
+                    "[{label}] capture paused (game not in foreground; minimized={min} visible={vis})"
+                )
+            } else {
+                format!(
+                    "[{label}] NO FRAMES, last frame {frame_age}: window minimized={min} visible={vis} in foreground={fg}. The buffer is not updating; F9 would save the old footage."
+                )
+            }
         }
         None => format!("[{label}] NO FRAMES, last frame {frame_age}: the screen is not changing."),
     }

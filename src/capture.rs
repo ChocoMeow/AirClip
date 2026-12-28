@@ -414,7 +414,7 @@ pub fn run(a: CaptureArgs) -> Result<End> {
     ));
     if a.hwnd.is_some() {
         crate::util::log(
-            "capture: cropped to the game window; a window covering the game can appear in the clip",
+            "capture: cropped to the game window; paused while another window is in front",
         );
     }
     let mut sink = Sink::new(&a, dup.crop.w, dup.crop.h)?;
@@ -458,6 +458,14 @@ pub fn run(a: CaptureArgs) -> Result<End> {
                 sink.resize(&a, dup.crop.w, dup.crop.h)?;
             }
         }
+        if let Some(h) = a.hwnd {
+            if !window_foreground(h) {
+                next_due = 0;
+                last_frame_at = Instant::now();
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        }
         sink.poll_sample(&a);
         let now = crate::util::qpc_now();
         // Wake within 1.5 ms of the target slot without burning an extra 1 ms sleep/context switch.
@@ -473,6 +481,15 @@ pub fn run(a: CaptureArgs) -> Result<End> {
         }
         match grab {
             Ok(Grab::Frame(raw_ts)) => {
+                // Re-check foreground right after AcquireNextFrame so an Alt-Tab mid-wait never
+                // leaks a desktop or other-app frame into the clip or match detector.
+                if let Some(h) = a.hwnd {
+                    if !window_foreground(h) {
+                        next_due = 0;
+                        last_frame_at = Instant::now();
+                        continue;
+                    }
+                }
                 let ts = if last_push_ts != 0 && raw_ts <= last_push_ts {
                     last_push_ts + 1
                 } else {

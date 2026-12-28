@@ -486,7 +486,7 @@ impl App {
             State::Recording => format!("正在錄製 {name}"),
             State::WaitingMatch => format!("等待 {name} 對局"),
             State::RecordingMatch => format!("正在錄製 {name} 對局"),
-            State::NoFrames => format!("{name}：沒有畫面（最小化？）"),
+            State::NoFrames => format!("{name}：暫停擷取（背景／最小化）"),
             State::Paused => "已暫停".to_string(),
         }
     }
