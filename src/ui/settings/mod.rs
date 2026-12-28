@@ -11,14 +11,15 @@ mod tests;
 mod widgets;
 
 use crate::config::games::{self, Game};
-use crate::config::settings::{self as config, Settings};
+use crate::config::settings::{self as config, ExtraAudioSource, Settings};
 use crate::detect::match_detect::MatchRule;
+use crate::media::audio::{self, AudioDevice};
 use crate::platform::util::log;
 use crate::ui::tray;
 use cpui::{
     App, AppControl, Appearance, Bitmap, FontSpec, IconName, Locale, Options, Ui, Waker, Window,
 };
-use form::{game_title, suggest_game_id, GameForm};
+use form::{game_title, split_words, suggest_game_id, GameForm};
 use picker::{PickTarget, WindowPicker};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
@@ -78,6 +79,9 @@ struct Editor {
     baseline_settings: Settings,
     baseline_games: Vec<Game>,
     clips_edit: String,
+    mic_devices: Vec<AudioDevice>,
+    mic_menu_gen: u64,
+    extra_audio_exes: Vec<String>,
     page: Page,
     selected: usize,
     form: GameForm,
@@ -160,11 +164,22 @@ fn window_options() -> Options {
 impl Editor {
     fn new(draft: Draft, font_ok: bool) -> Self {
         let clips_edit = config::clips_dir_setting(&draft.settings.clips_dir, &draft.base);
+        let extra_audio_exes = draft
+            .settings
+            .cfg
+            .audio
+            .extra_sources
+            .iter()
+            .map(|s| s.exe.join(", "))
+            .collect();
         let form = GameForm::from_game(draft.games.first());
         Self {
             baseline_settings: draft.settings.clone(),
             baseline_games: draft.games.clone(),
             clips_edit,
+            mic_devices: audio::list_mic_devices(),
+            mic_menu_gen: 0,
+            extra_audio_exes,
             page: Page::Video,
             selected: 0,
             form,
@@ -176,6 +191,46 @@ impl Editor {
             confirm_close: false,
             hide_after_frame: false,
             draft,
+        }
+    }
+
+    fn sync_extra_audio_exes(&mut self) {
+        self.extra_audio_exes = self
+            .draft
+            .settings
+            .cfg
+            .audio
+            .extra_sources
+            .iter()
+            .map(|s| s.exe.join(", "))
+            .collect();
+    }
+
+    fn add_manual_audio_source(&mut self) {
+        let n = self.draft.settings.cfg.audio.extra_sources.len() + 1;
+        self.draft
+            .settings
+            .cfg
+            .audio
+            .extra_sources
+            .push(ExtraAudioSource {
+                name: format!("音訊來源 {n}"),
+                exe: vec!["app.exe".into()],
+                enabled: true,
+                gain: 1.0,
+            });
+        self.extra_audio_exes.push("app.exe".into());
+        self.error.clear();
+    }
+
+    fn remove_audio_source(&mut self, idx: usize) {
+        let sources = &mut self.draft.settings.cfg.audio.extra_sources;
+        if idx < sources.len() {
+            sources.remove(idx);
+            if idx < self.extra_audio_exes.len() {
+                self.extra_audio_exes.remove(idx);
+            }
+            self.error.clear();
         }
     }
 
@@ -197,6 +252,15 @@ impl Editor {
     fn current_settings(&self) -> Settings {
         let mut s = self.draft.settings.clone();
         s.clips_dir = config::resolve_clips_dir(&self.clips_edit, &self.draft.base);
+        for (src, edit) in s
+            .cfg
+            .audio
+            .extra_sources
+            .iter_mut()
+            .zip(&self.extra_audio_exes)
+        {
+            src.exe = split_words(edit);
+        }
         s
     }
 
@@ -230,6 +294,9 @@ impl Editor {
         if page != self.page && self.commit_form() {
             self.error.clear();
             self.page = page;
+            if page == Page::Audio {
+                self.mic_devices = audio::list_mic_devices();
+            }
         }
     }
 
@@ -293,6 +360,7 @@ impl Editor {
         self.draft.settings = Settings::defaults(&self.draft.base);
         self.clips_edit =
             config::clips_dir_setting(&self.draft.settings.clips_dir, &self.draft.base);
+        self.sync_extra_audio_exes();
         if !self.draft.games_locked {
             self.draft.games = games::parse(games::DEFAULT).unwrap_or_default();
             self.selected = 0;
@@ -328,6 +396,7 @@ impl Editor {
             }
         }
         self.draft.settings = settings.clone();
+        self.sync_extra_audio_exes();
         self.baseline_settings = settings;
         self.baseline_games = self.draft.games.clone();
         self.error.clear();

@@ -1,4 +1,5 @@
-//! Game audio (process loopback by PID), Discord, and microphone, aligned on the QPC clock, mixed, AAC encoded.
+//! Game audio (process loopback by PID), microphone (default or user-selected device), and
+//! user-configured extra application audio sources, aligned on the QPC clock, mixed, AAC encoded.
 //! One thread drains WASAPI every ~10 ms (driven by the first live source's event, with a 15 ms fallback)
 //! so Windows's small ~20-30 ms process-loopback buffer never overflows, while batching AAC encoding
 //! every ~42 ms at below-normal priority (never real-time MMCSS, so it cannot preempt the game or mouse).
@@ -7,6 +8,7 @@ use super::aac::Aac;
 use super::encoder::{self, MatchPkt, Shared};
 use super::gpu::Sendable;
 use super::mixer::{self, Queue, BLOCK};
+use crate::config::settings::ExtraAudioSource;
 use crate::platform::stats::Stats;
 use crate::platform::util::{log, qpc_now};
 use std::mem::ManuallyDrop;
@@ -14,12 +16,14 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
-use windows::core::{implement, Error, IUnknown, Interface, Ref, Result, HRESULT};
+use windows::core::{implement, Error, IUnknown, Interface, Ref, Result, HRESULT, HSTRING};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
+    STGM_READ,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
@@ -30,6 +34,53 @@ const LAG: i64 = 2400;
 const ENCODE_BATCH: i64 = BLOCK as i64 * 2;
 
 pub use crate::config::settings::AudioCfg;
+
+/// An active Windows audio input (microphone) endpoint shown in Settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+}
+
+/// Active microphone devices currently available in Windows.
+pub fn list_mic_devices() -> Vec<AudioDevice> {
+    // SAFETY: standard WASAPI endpoint enumeration on an STA/MTA thread.
+    unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else {
+            return Vec::new();
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(device) = collection.Item(i) else {
+                continue;
+            };
+            let Ok(raw_id) = device.GetId() else {
+                continue;
+            };
+            let id = raw_id.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(raw_id.0.cast()));
+            if id.is_empty() {
+                continue;
+            }
+            let name = device
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName).ok())
+                .map(|val| val.to_string())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| id.clone());
+            out.push(AudioDevice { id, name });
+        }
+        out.sort_by_key(|a| a.name.to_lowercase());
+        out
+    }
+}
 
 pub struct AudioArgs {
     pub cfg: AudioCfg,
@@ -90,18 +141,21 @@ fn process_client(pid: u32) -> Result<IAudioClient> {
     }
 }
 
-fn endpoint_client(flow: EDataFlow) -> Result<IAudioClient> {
-    // SAFETY: standard endpoint activation.
+fn endpoint_client(flow: EDataFlow, id: Option<&str>) -> Result<IAudioClient> {
+    // SAFETY: standard WASAPI endpoint activation.
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        devices
-            .GetDefaultAudioEndpoint(flow, eConsole)?
-            .Activate(CLSCTX_ALL, None)
+        let device = match id {
+            Some(id) => devices.GetDevice(&HSTRING::from(id))?,
+            None => devices.GetDefaultAudioEndpoint(flow, eConsole)?,
+        };
+        device.Activate(CLSCTX_ALL, None)
     }
 }
 
 struct Source {
-    name: &'static str,
+    name: String,
+    extra_idx: Option<usize>,
     client: IAudioClient,
     capture: IAudioCaptureClient,
     event: HANDLE,
@@ -112,7 +166,13 @@ struct Source {
 }
 
 impl Source {
-    fn open(client: IAudioClient, loopback: bool, name: &'static str, vol: f32) -> Result<Self> {
+    fn open(
+        client: IAudioClient,
+        loopback: bool,
+        name: impl Into<String>,
+        vol: f32,
+        extra_idx: Option<usize>,
+    ) -> Result<Self> {
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
             nChannels: 2,
@@ -137,7 +197,8 @@ impl Source {
             client.SetEventHandle(event)?;
             let capture: IAudioCaptureClient = client.GetService()?;
             Ok(Self {
-                name,
+                name: name.into(),
+                extra_idx,
                 client,
                 capture,
                 event,
@@ -224,7 +285,7 @@ impl Drop for Source {
 
 fn open_game(pid: Option<u32>, vol: f32) -> Result<Source> {
     if let Some(pid) = pid {
-        match process_client(pid).and_then(|c| Source::open(c, true, "game", vol)) {
+        match process_client(pid).and_then(|c| Source::open(c, true, "game", vol, None)) {
             Ok(s) => {
                 log(format!(
                     "audio: game sound via process loopback (pid {pid}), other apps are not recorded"
@@ -237,41 +298,69 @@ fn open_game(pid: Option<u32>, vol: f32) -> Result<Source> {
             )),
         }
     }
-    let s = Source::open(endpoint_client(eRender)?, true, "system", vol)?;
-    log("audio: recording all system sound (includes Discord and other apps)");
+    let s = Source::open(endpoint_client(eRender, None)?, true, "system", vol, None)?;
+    log("audio: recording all system sound (includes other apps)");
     Ok(s)
 }
 
-fn open_discord(vol: f32) -> Result<Source> {
-    let pid = crate::detect::windows::discord_pid()
-        .ok_or_else(|| Error::new(E_FAIL, "Discord is not running"))?;
-    let s = process_client(pid).and_then(|c| Source::open(c, true, "discord", vol))?;
+fn open_mic(device_id: &str, vol: f32) -> Result<Source> {
+    let trimmed = device_id.trim();
+    if !trimmed.is_empty() {
+        match endpoint_client(eCapture, Some(trimmed))
+            .and_then(|c| Source::open(c, false, "mic", vol, None))
+        {
+            Ok(s) => {
+                log(format!("audio: microphone ({trimmed}) added"));
+                return Ok(s);
+            }
+            Err(e) => log(format!(
+                "audio: selected microphone unavailable (0x{:08X}); falling back to default input device",
+                e.code().0
+            )),
+        }
+    }
+    let s = Source::open(endpoint_client(eCapture, None)?, false, "mic", vol, None)?;
+    log("audio: microphone (default input device) added");
+    Ok(s)
+}
+
+fn open_extra(src: &ExtraAudioSource, idx: usize) -> Result<Source> {
+    let pid = crate::detect::windows::root_pid_for_exes(&src.exe)
+        .ok_or_else(|| Error::new(E_FAIL, "process is not running"))?;
+    let s =
+        process_client(pid).and_then(|c| Source::open(c, true, &src.name, src.gain, Some(idx)))?;
     log(format!(
-        "audio: Discord sound via process loopback (pid {pid})"
+        "audio: '{}' via process loopback (pid {pid})",
+        src.name
     ));
     Ok(s)
 }
 
-fn add_discord(sources: &mut Vec<Source>, cfg: &AudioCfg, start: bool) {
-    if !cfg.discord
-        || sources
-            .iter()
-            .any(|s| s.name == "system" || (s.name == "discord" && !s.dead))
-    {
+fn sync_extra_sources(sources: &mut Vec<Source>, cfg: &AudioCfg, start: bool) {
+    if sources.iter().any(|s| s.name == "system") {
         return;
     }
-    sources.retain(|s| s.name != "discord");
-    match open_discord(cfg.discord_gain) {
-        Ok(s) => {
-            // SAFETY: the client was initialised on this thread.
-            if !start || unsafe { s.client.Start() }.is_ok() {
-                sources.push(s);
+    for (idx, extra) in cfg.extra_sources.iter().enumerate() {
+        if !extra.enabled || extra.exe.iter().all(|e| e.trim().is_empty()) {
+            continue;
+        }
+        if sources.iter().any(|s| s.extra_idx == Some(idx) && !s.dead) {
+            continue;
+        }
+        sources.retain(|s| s.extra_idx != Some(idx));
+        match open_extra(extra, idx) {
+            Ok(s) => {
+                // SAFETY: the client was initialised on this thread.
+                if !start || unsafe { s.client.Start() }.is_ok() {
+                    sources.push(s);
+                }
             }
+            Err(_) if !start => log(format!(
+                "audio: '{}' is not running yet; it will be added when it starts",
+                extra.name
+            )),
+            Err(_) => {}
         }
-        Err(_) if !start => {
-            log("audio: Discord is not running yet; voice will be added when it starts")
-        }
-        Err(_) => {}
     }
 }
 
@@ -295,12 +384,8 @@ pub fn run(a: AudioArgs) -> Result<()> {
         }
     }
     if a.cfg.mic {
-        match endpoint_client(eCapture).and_then(|c| Source::open(c, false, "mic", a.cfg.mic_gain))
-        {
-            Ok(s) => {
-                log("audio: microphone (default input device) added");
-                sources.push(s);
-            }
+        match open_mic(&a.cfg.mic_device, a.cfg.mic_gain) {
+            Ok(s) => sources.push(s),
             Err(e) => log(format!(
                 "[{}] no microphone: 0x{:08X} {}",
                 a.label,
@@ -309,8 +394,9 @@ pub fn run(a: AudioArgs) -> Result<()> {
             )),
         }
     }
-    add_discord(&mut sources, &a.cfg, false);
-    if sources.is_empty() && !a.cfg.discord {
+    sync_extra_sources(&mut sources, &a.cfg, false);
+    let has_enabled_extra = a.cfg.extra_sources.iter().any(|s| s.enabled);
+    if sources.is_empty() && !has_enabled_extra {
         log(format!(
             "[{}] no audio source available, recording video only",
             a.label
@@ -337,7 +423,7 @@ pub fn run(a: AudioArgs) -> Result<()> {
         vec![0i32; BLOCK * 2],
         Vec::<i16>::with_capacity(BLOCK * 2 * 4),
     );
-    let mut last_discord_try = std::time::Instant::now();
+    let mut last_extra_try = std::time::Instant::now();
     while !a.shutdown.load(Relaxed) {
         if let Some(ev) = sources.iter().find(|s| !s.dead).map(|s| s.event) {
             // SAFETY: event handle belongs to a live Source owned by this thread.
@@ -348,9 +434,9 @@ pub fn run(a: AudioArgs) -> Result<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
         let now = qpc_now();
-        if last_discord_try.elapsed() >= Duration::from_secs(5) {
-            last_discord_try = std::time::Instant::now();
-            add_discord(&mut sources, &a.cfg, true);
+        if has_enabled_extra && last_extra_try.elapsed() >= Duration::from_secs(5) {
+            last_extra_try = std::time::Instant::now();
+            sync_extra_sources(&mut sources, &a.cfg, true);
         }
         for s in sources.iter_mut() {
             s.drain(t0, now, &a.stats);

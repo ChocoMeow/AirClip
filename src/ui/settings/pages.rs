@@ -2,12 +2,20 @@
 
 use super::form::game_title;
 use super::picker::PickTarget;
-use super::widgets::{audio_source_field, page_title, switch_field, text_field};
+use super::widgets::{audio_source_field, compact_select, page_title, switch_field, text_field};
 use super::{Editor, CLIPS_FOLDER, DELETE_GAME};
 use crate::config::games;
 use crate::config::settings as config;
 use crate::detect::match_detect::MatchMode;
+use crate::media::audio;
 use cpui::{FileDialog, IconName, Ui};
+
+enum AudioAction {
+    RefreshMics,
+    Pick(PickTarget),
+    AddManual,
+    Remove(usize),
+}
 
 impl Editor {
     pub(super) fn page_video(&mut self, ui: &mut Ui<'_>) {
@@ -43,40 +51,136 @@ impl Editor {
         page_title(
             ui,
             "音訊",
-            "預設只錄遊戲聲與麥克風。開啟 Discord 後會另外收 Discord 的聲音。",
+            "預設錄製遊戲聲與麥克風，也可自行選擇麥克風裝置或新增其他應用程式的聲音。",
         );
-        let a = &mut self.draft.settings.cfg.audio;
+
+        let mut mic_options: Vec<(String, String)> =
+            std::iter::once((String::new(), "系統預設麥克風".into()))
+                .chain(
+                    self.mic_devices
+                        .iter()
+                        .map(|d| (d.id.clone(), d.name.clone())),
+                )
+                .collect();
+        let saved_mic = self.draft.settings.cfg.audio.mic_device.trim();
+        if !saved_mic.is_empty() && !mic_options.iter().any(|(id, _)| id == saved_mic) {
+            mic_options.push((saved_mic.to_string(), "（已中斷連線的裝置）".into()));
+        }
+
+        let mut action: Option<AudioAction> = None;
+
         ui.card().children(|ui| {
-            for (i, (label, desc, on, gain)) in [
-                (
-                    "錄製遊戲聲",
-                    "音量 0.0 到 4.0。",
-                    &mut a.game,
-                    &mut a.game_gain,
-                ),
-                (
-                    "錄製預設麥克風",
-                    "音量 0.0 到 4.0。",
-                    &mut a.mic,
-                    &mut a.mic_gain,
-                ),
-                (
-                    "錄製 Discord 聲音",
-                    "音量 0.0 到 4.0。Discord 需先開啟；之後才開也會自動接上。",
-                    &mut a.discord,
-                    &mut a.discord_gain,
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if i > 0 {
-                    ui.separator();
+            let a = &mut self.draft.settings.cfg.audio;
+            audio_source_field(
+                ui,
+                "錄製遊戲聲",
+                "音量 0.0 到 4.0。",
+                &mut a.game,
+                &mut a.game_gain,
+                |_| {},
+            );
+            ui.separator();
+            let mic_on = a.mic;
+            audio_source_field(
+                ui,
+                "錄製麥克風",
+                "音量 0.0 到 4.0。若指定的裝置未連線，錄影時會自動改用系統預設麥克風。",
+                &mut a.mic,
+                &mut a.mic_gain,
+                |ui| {
+                    if compact_select(
+                        ui,
+                        &mut a.mic_device,
+                        &mic_options,
+                        220.0,
+                        !mic_on,
+                        &mut self.mic_menu_gen,
+                    ) {
+                        action = Some(AudioAction::RefreshMics);
+                    }
+                },
+            );
+        });
+
+        ui.card().children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.heading("額外音訊來源");
+                ui.spacer();
+                if ui
+                    .button("選擇視窗新增")
+                    .primary()
+                    .icon(IconName::Monitor)
+                    .clicked()
+                {
+                    action = Some(AudioAction::Pick(PickTarget::AddAudioSource));
                 }
-                audio_source_field(ui, label, desc, on, gain);
+                if ui
+                    .button("手動新增")
+                    .outline()
+                    .icon(IconName::Plus)
+                    .clicked()
+                {
+                    action = Some(AudioAction::AddManual);
+                }
+            });
+            ui.text("只錄指定應用程式的聲音（例如 Discord、Spotify、瀏覽器）；程式稍後開啟也會自動接上。")
+                .muted()
+                .text_sm();
+
+            let sources = &mut self.draft.settings.cfg.audio.extra_sources;
+            if sources.is_empty() {
+                ui.text("尚未加入額外音訊來源。").muted().text_sm();
+            } else {
+                for (idx, (src, exe_edit)) in
+                    sources.iter_mut().zip(&mut self.extra_audio_exes).enumerate()
+                {
+                    ui.separator();
+                    let label = match src.name.trim() {
+                        "" => format!("音訊來源 {}", idx + 1),
+                        name => name.to_string(),
+                    };
+                    audio_source_field(ui, &label, "", &mut src.enabled, &mut src.gain, |ui| {
+                        if ui
+                            .button("從視窗選擇")
+                            .icon(IconName::Monitor)
+                            .outline()
+                            .icon_only()
+                            .tooltip("從開啟的視窗選擇應用程式")
+                            .clicked()
+                        {
+                            action = Some(AudioAction::Pick(PickTarget::UpdateAudioSource(idx)));
+                        }
+                        if ui
+                            .button("刪除")
+                            .icon(IconName::Trash)
+                            .danger()
+                            .icon_only()
+                            .tooltip("刪除此音訊來源")
+                            .clicked()
+                        {
+                            action = Some(AudioAction::Remove(idx));
+                        }
+                    });
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        ui.column().w_fill().children(|ui| {
+                            ui.field("名稱").children(|ui| {
+                                ui.text_input(&mut src.name)
+                                    .placeholder("例如 Discord、Spotify");
+                            });
+                        });
+                        ui.column().w_fill().children(|ui| {
+                            ui.field("exe 名稱").children(|ui| {
+                                ui.text_input(exe_edit)
+                                    .placeholder("逗號分隔，例如 Discord.exe");
+                            });
+                        });
+                    });
+                }
             }
         });
+
         ui.card().children(|ui| {
+            let a = &mut self.draft.settings.cfg.audio;
             ui.field("AAC 位元率").children(|ui| {
                 ui.segmented(&mut a.kbps).children(|group| {
                     for k in config::AUDIO_KBPS {
@@ -90,6 +194,14 @@ impl Editor {
                     ui.number_input(&mut a.offset_ms, config::OFFSET_RANGE);
                 });
         });
+
+        match action {
+            Some(AudioAction::RefreshMics) => self.mic_devices = audio::list_mic_devices(),
+            Some(AudioAction::Pick(target)) => self.open_window_picker(target),
+            Some(AudioAction::AddManual) => self.add_manual_audio_source(),
+            Some(AudioAction::Remove(idx)) => self.remove_audio_source(idx),
+            None => {}
+        }
     }
 
     pub(super) fn page_hotkeys(&mut self, ui: &mut Ui<'_>) {

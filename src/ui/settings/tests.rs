@@ -99,4 +99,16 @@ fn sidebar_game_selection_and_editing_transitions() {
     editor.set_sidebar_compact(false);
     assert!(!editor.sidebar_compact);
     assert_eq!(game_initial(&editor.draft.games[0]), "A");
+
+    // Adding, editing, and removing extra audio sources updates settings cleanly.
+    editor.add_manual_audio_source();
+    assert_eq!(editor.draft.settings.cfg.audio.extra_sources.len(), 1);
+    editor.extra_audio_exes[0] = "Spotify.exe, Music.exe".into();
+    let settings = editor.current_settings();
+    assert_eq!(
+        settings.cfg.audio.extra_sources[0].exe,
+        vec!["Spotify.exe", "Music.exe"]
+    );
+    editor.remove_audio_source(0);
+    assert!(editor.draft.settings.cfg.audio.extra_sources.is_empty());
 }

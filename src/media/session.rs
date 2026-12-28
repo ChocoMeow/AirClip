@@ -258,7 +258,7 @@ impl Session {
                 .map_err(|_| windows::core::Error::empty())?
         };
 
-        let audio_thread = if cfg.audio.game || cfg.audio.mic || cfg.audio.discord {
+        let audio_thread = if cfg.audio.has_any_enabled() {
             let a = AudioArgs {
                 cfg: cfg.audio.clone(),
                 pid: audio_pid,

@@ -137,17 +137,18 @@ fn process_ids(games: &[Game]) -> Vec<(usize, Vec<u32>)> {
     found
 }
 
-/// Root Discord process (parent is not Discord), so process-loopback can include the helper that plays voice.
-pub fn discord_pid() -> Option<u32> {
-    const EXES: [&str; 4] = [
-        "discord.exe",
-        "discordptb.exe",
-        "discordcanary.exe",
-        "discorddevelopment.exe",
-    ];
+/// Root process matching any name in `exes` (parent is not in the matched set), so
+/// process-loopback includes child/helper processes that play audio (e.g. Electron/Chromium apps).
+pub fn root_pid_for_exes(exes: &[String]) -> Option<u32> {
+    if exes.iter().all(|e| e.trim().is_empty()) {
+        return None;
+    }
     let mut procs = Vec::new();
     each_process(|exe, pid, parent| {
-        if EXES.iter().any(|e| e.eq_ignore_ascii_case(exe)) {
+        if exes
+            .iter()
+            .any(|e| !e.trim().is_empty() && e.trim().eq_ignore_ascii_case(exe))
+        {
             procs.push((pid, parent));
         }
     });

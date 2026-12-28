@@ -38,6 +38,7 @@ pub(super) fn audio_source_field(
     desc: &str,
     enabled: &mut bool,
     gain: &mut f32,
+    actions: impl FnOnce(&mut Ui<'_>),
 ) {
     ui.column().w_fill().gap(8).children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -52,6 +53,7 @@ pub(super) fn audio_source_field(
             } else {
                 readout.muted();
             }
+            actions(ui);
         });
         ui.row().w_fill().disabled(!*enabled).children(|ui| {
             ui.slider(gain, config::GAIN_RANGE).step(0.1).w_fill();
@@ -60,6 +62,62 @@ pub(super) fn audio_source_field(
             ui.text(desc).muted().text_sm();
         }
     });
+}
+
+/// Compact select trigger with a native CPUI dropdown menu so long labels stay readable without
+/// stretching the trigger. Returns `true` when clicked to open.
+pub(super) fn compact_select(
+    ui: &mut Ui<'_>,
+    value: &mut String,
+    options: &[(String, String)],
+    width: f32,
+    disabled: bool,
+    menu_gen: &mut u64,
+) -> bool {
+    let t = ui.theme();
+    let current = options
+        .iter()
+        .find(|(id, _)| id == value)
+        .map_or("", |(_, label)| label.as_str());
+    let (_, trigger) = ui.key(*menu_gen, |ui| {
+        let trigger_box = ui
+            .row()
+            .w(width)
+            .h(t.control_height)
+            .px(10)
+            .gap(8)
+            .items_center()
+            .rounded(t.radius)
+            .bg(t.surface)
+            .border(1, t.border)
+            .disabled(disabled);
+        let trigger_box = if disabled {
+            trigger_box.opacity(t.disabled_opacity)
+        } else {
+            trigger_box
+                .hover(|s| s.border(1, t.border_strong).bg(t.muted.alpha(0.4)))
+                .active(|s| s.bg(t.muted))
+        };
+        trigger_box.children_with_response(|ui| {
+            ui.text(current).truncate();
+            ui.spacer();
+            ui.icon(IconName::ChevronDown)
+                .size(14)
+                .text_color(t.muted_foreground);
+        })
+    });
+    if trigger.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.dropdown_menu(&trigger).align(Align::End).children(|ui| {
+        for (id, label) in options {
+            if ui.menu_item(label).checked(id == value).clicked() {
+                *value = id.clone();
+                *menu_gen = menu_gen.wrapping_add(1);
+            }
+        }
+    });
+    trigger.clicked()
 }
 
 /// Switch with its Traditional Chinese label optically centered against the 20px track.

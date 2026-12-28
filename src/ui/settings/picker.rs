@@ -3,6 +3,7 @@
 use super::form::{is_placeholder_id, suggest_game_id, suggest_game_name};
 use super::{wake, Editor, Page, WINDOW_PICKER};
 use crate::config::games::Game;
+use crate::config::settings::ExtraAudioSource;
 use crate::detect::match_detect::MatchRule;
 use crate::detect::windows::{self as detect, OpenWindow, RgbaImage};
 use cpui::{Bitmap, CursorIcon, IconName, Ui};
@@ -12,6 +13,8 @@ use std::sync::mpsc::Receiver;
 pub(super) enum PickTarget {
     AddNew,
     UpdateSelected,
+    AddAudioSource,
+    UpdateAudioSource(usize),
 }
 
 struct WindowEntry {
@@ -46,6 +49,10 @@ impl Default for WindowPicker {
 
 fn rgba_to_bitmap(img: Option<&RgbaImage>) -> Option<Bitmap> {
     img.and_then(|i| Bitmap::from_rgba(i.width, i.height, i.rgba.clone()))
+}
+
+fn has_exe(exes: &[String], exe: &str) -> bool {
+    exes.iter().any(|e| e.trim().eq_ignore_ascii_case(exe))
 }
 
 impl WindowPicker {
@@ -105,11 +112,12 @@ impl Editor {
         self.error.clear();
         match target {
             PickTarget::AddNew => {
-                if let Some(existing) = self.draft.games.iter().position(|g| {
-                    g.exe
-                        .iter()
-                        .any(|e| e.trim().eq_ignore_ascii_case(&window.exe))
-                }) {
+                if let Some(existing) = self
+                    .draft
+                    .games
+                    .iter()
+                    .position(|g| has_exe(&g.exe, &window.exe))
+                {
                     self.page = Page::Games;
                     self.selected = existing;
                     self.show_selected();
@@ -156,6 +164,45 @@ impl Editor {
                     window.exe
                 );
             }
+            PickTarget::AddAudioSource => {
+                let sources = &mut self.draft.settings.cfg.audio.extra_sources;
+                if let Some(existing) = sources.iter_mut().find(|s| has_exe(&s.exe, &window.exe)) {
+                    existing.enabled = true;
+                    let name = existing.name.clone();
+                    self.status = format!(
+                        "「{name}」（{}）已在音訊來源清單中，已為您啟用。",
+                        window.exe
+                    );
+                    return;
+                }
+                let name = suggest_game_name(&window.title, &window.exe);
+                sources.push(ExtraAudioSource {
+                    name: name.clone(),
+                    exe: vec![window.exe.clone()],
+                    enabled: true,
+                    gain: 1.0,
+                });
+                self.extra_audio_exes.push(window.exe.clone());
+                self.status = format!(
+                    "已新增音訊來源「{name}」（{}），按「儲存」後套用。",
+                    window.exe
+                );
+            }
+            PickTarget::UpdateAudioSource(idx) => {
+                let Some(src) = self.draft.settings.cfg.audio.extra_sources.get_mut(idx) else {
+                    return;
+                };
+                let name = suggest_game_name(&window.title, &window.exe);
+                src.name = name.clone();
+                src.exe = vec![window.exe.clone()];
+                if let Some(edit) = self.extra_audio_exes.get_mut(idx) {
+                    *edit = window.exe.clone();
+                }
+                self.status = format!(
+                    "已套用音訊來源「{name}」（{}），按「儲存」後套用。",
+                    window.exe
+                );
+            }
         }
     }
 
@@ -169,6 +216,12 @@ impl Editor {
             }
             PickTarget::UpdateSelected => {
                 "點選下方開啟中的應用程式，將其視窗名稱與執行檔套用至目前選取的遊戲。"
+            }
+            PickTarget::AddAudioSource => {
+                "點選下方開啟中的應用程式，將其加入額外音訊來源（只錄該程式的聲音）。"
+            }
+            PickTarget::UpdateAudioSource(_) => {
+                "點選下方開啟中的應用程式，套用其名稱與執行檔至此音訊來源。"
             }
         };
         let mut picked: Option<OpenWindow> = None;
@@ -242,13 +295,26 @@ impl Editor {
                     }
 
                     ui.grid_cols(3).gap(12).children(|ui| {
+                        let picking_audio = matches!(
+                            self.picker.target,
+                            PickTarget::AddAudioSource | PickTarget::UpdateAudioSource(_)
+                        );
                         for idx in indices {
                             let entry = &self.picker.entries[idx];
-                            let already_added = self.draft.games.iter().any(|g| {
-                                g.exe
+                            let already_added = if picking_audio {
+                                self.draft
+                                    .settings
+                                    .cfg
+                                    .audio
+                                    .extra_sources
                                     .iter()
-                                    .any(|e| e.trim().eq_ignore_ascii_case(&entry.window.exe))
-                            });
+                                    .any(|s| has_exe(&s.exe, &entry.window.exe))
+                            } else {
+                                self.draft
+                                    .games
+                                    .iter()
+                                    .any(|g| has_exe(&g.exe, &entry.window.exe))
+                            };
                             let t = ui.theme();
                             let border = if already_added {
                                 t.accent.alpha(0.55)

@@ -18,16 +18,31 @@ pub const AUDIO_KBPS: [u32; 4] = [96, 128, 160, 192];
 pub const HOTKEY_RANGE: RangeInclusive<u32> = 1..=12;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ExtraAudioSource {
+    pub name: String,
+    pub exe: Vec<String>,
+    pub enabled: bool,
+    pub gain: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AudioCfg {
     pub game: bool,
     pub mic: bool,
-    pub discord: bool,
+    /// Empty = Windows default input device; otherwise a WASAPI endpoint ID.
+    pub mic_device: String,
     pub game_gain: f32,
     pub mic_gain: f32,
-    pub discord_gain: f32,
+    pub extra_sources: Vec<ExtraAudioSource>,
     pub kbps: u32,
     /// Positive delays the audio relative to the video.
     pub offset_ms: i64,
+}
+
+impl AudioCfg {
+    pub fn has_any_enabled(&self) -> bool {
+        self.game || self.mic || self.extra_sources.iter().any(|s| s.enabled)
+    }
 }
 
 /// Everything a recording session needs.
@@ -65,10 +80,10 @@ impl Settings {
                 audio: AudioCfg {
                     game: true,
                     mic: true,
-                    discord: false,
+                    mic_device: String::new(),
                     game_gain: 1.0,
                     mic_gain: 1.0,
-                    discord_gain: 1.0,
+                    extra_sources: Vec::new(),
                     kbps: 192,
                     offset_ms: 0,
                 },
@@ -94,12 +109,24 @@ struct Video {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+struct RawAudioSource {
+    name: Option<String>,
+    exe: Option<Vec<String>>,
+    enabled: Option<bool>,
+    gain: Option<f32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Audio {
     game: Option<bool>,
     mic: Option<bool>,
-    discord: Option<bool>,
+    mic_device: Option<String>,
     game_gain: Option<f32>,
     mic_gain: Option<f32>,
+    source: Option<Vec<RawAudioSource>>,
+    // Legacy fields from older config.toml files; migrated to `extra_sources` when enabled.
+    discord: Option<bool>,
     discord_gain: Option<f32>,
     kbps: Option<u32>,
     offset_ms: Option<i64>,
@@ -190,7 +217,7 @@ fn toml_f32(v: f32) -> String {
 
 /// Commented config.toml text for the given settings.
 pub fn render(s: &Settings, base: &Path) -> String {
-    format!(
+    let mut out = format!(
         "\
 # AirClip settings. Open Settings from the tray menu, or edit this file and choose Reload settings.
 # Anything missing or invalid falls back to the default shown here and is reported in the log.
@@ -203,14 +230,43 @@ buffer_secs = {buffer}      # how many seconds are kept in RAM (about 7.5 MB per
 
 [audio]
 game = {game}           # the game's own sound
-mic = {mic}            # default microphone
-discord = {discord}        # Discord voice and sounds; other apps stay out of the clip
+mic = {mic}            # microphone input
+mic_device = {mic_device}       # empty = Windows default microphone
 game_gain = {game_gain}       # 0.0 to 4.0
 mic_gain = {mic_gain}
-discord_gain = {discord_gain}
 kbps = {kbps}            # 96, 128, 160 or 192
 offset_ms = {offset}         # delay sound by this many ms (negative = earlier), for fixing a constant A/V offset
-
+",
+        height = s.cfg.height,
+        fps = s.cfg.fps,
+        bitrate = s.cfg.bitrate_kbps,
+        buffer = s.cfg.buffer_secs,
+        game = s.cfg.audio.game,
+        mic = s.cfg.audio.mic,
+        mic_device = toml_string(s.cfg.audio.mic_device.trim()),
+        game_gain = toml_f32(s.cfg.audio.game_gain),
+        mic_gain = toml_f32(s.cfg.audio.mic_gain),
+        kbps = s.cfg.audio.kbps,
+        offset = s.cfg.audio.offset_ms,
+    );
+    for src in &s.cfg.audio.extra_sources {
+        let exe = src
+            .exe
+            .iter()
+            .map(|e| e.trim())
+            .filter(|e| !e.is_empty())
+            .map(toml_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "\n[[audio.source]]\nname = {}\nexe = [{exe}]\nenabled = {}\ngain = {}\n",
+            toml_string(src.name.trim()),
+            src.enabled,
+            toml_f32(src.gain),
+        ));
+    }
+    out.push_str(&format!(
+        "\n\
 [hotkeys]
 save = {save}           # F1 to F12
 quit = {quit}             # empty = no quit hotkey; quit from the tray menu
@@ -222,18 +278,6 @@ notify_on_save = {notify} # tray balloon with the file name (Windows hides it wh
 below_normal_priority = {below}  # lets the game win any CPU contention
 gpu_priority = {gpu}      # -7 to 7. Default 0 (Windows default); negative lets the game win GPU contention
 ",
-        height = s.cfg.height,
-        fps = s.cfg.fps,
-        bitrate = s.cfg.bitrate_kbps,
-        buffer = s.cfg.buffer_secs,
-        game = s.cfg.audio.game,
-        mic = s.cfg.audio.mic,
-        discord = s.cfg.audio.discord,
-        game_gain = toml_f32(s.cfg.audio.game_gain),
-        mic_gain = toml_f32(s.cfg.audio.mic_gain),
-        discord_gain = toml_f32(s.cfg.audio.discord_gain),
-        kbps = s.cfg.audio.kbps,
-        offset = s.cfg.audio.offset_ms,
         save = toml_string(&key_name(s.save_key)),
         quit = toml_string(&key_name(s.quit_key)),
         clips = toml_string(&clips_dir_setting(&s.clips_dir, base)),
@@ -241,7 +285,8 @@ gpu_priority = {gpu}      # -7 to 7. Default 0 (Windows default); negative lets 
         notify = s.notify,
         below = s.below_normal,
         gpu = s.cfg.gpu_prio,
-    )
+    ));
+    out
 }
 
 /// Write config.toml. Fails if `check` rejects the settings or the folder is not writable.
@@ -322,7 +367,9 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
     );
     c.audio.game = f.audio.game.unwrap_or(c.audio.game);
     c.audio.mic = f.audio.mic.unwrap_or(c.audio.mic);
-    c.audio.discord = f.audio.discord.unwrap_or(c.audio.discord);
+    if let Some(dev) = f.audio.mic_device {
+        c.audio.mic_device = dev.trim().to_string();
+    }
     take_range(
         &mut c.audio.game_gain,
         f.audio.game_gain,
@@ -337,13 +384,61 @@ pub fn parse(text: &str, base: &Path) -> (Settings, Vec<String>) {
         GAIN_RANGE,
         &mut warn,
     );
-    take_range(
-        &mut c.audio.discord_gain,
-        f.audio.discord_gain,
-        "discord_gain",
-        GAIN_RANGE,
-        &mut warn,
-    );
+    if let Some(raw_sources) = f.audio.source {
+        for (i, raw) in raw_sources.into_iter().enumerate() {
+            let mut gain = 1.0;
+            take_range(
+                &mut gain,
+                raw.gain,
+                &format!("audio.source[{}].gain", i + 1),
+                GAIN_RANGE,
+                &mut warn,
+            );
+            let exe: Vec<String> = raw
+                .exe
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+            let name = raw
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .or_else(|| exe.first().map(String::as_str))
+                .map(String::from)
+                .unwrap_or_else(|| format!("音訊來源 {}", i + 1));
+            c.audio.extra_sources.push(ExtraAudioSource {
+                name,
+                exe,
+                enabled: raw.enabled.unwrap_or(true),
+                gain,
+            });
+        }
+    } else if f.audio.discord == Some(true) {
+        let mut gain = 1.0;
+        take_range(
+            &mut gain,
+            f.audio.discord_gain,
+            "discord_gain",
+            GAIN_RANGE,
+            &mut warn,
+        );
+        c.audio.extra_sources.push(ExtraAudioSource {
+            name: "Discord".into(),
+            exe: [
+                "Discord.exe",
+                "DiscordPTB.exe",
+                "DiscordCanary.exe",
+                "DiscordDevelopment.exe",
+            ]
+            .map(String::from)
+            .into(),
+            enabled: true,
+            gain,
+        });
+    }
     if let Some(v) = f.audio.kbps {
         if AUDIO_KBPS.contains(&v) {
             c.audio.kbps = v;
@@ -418,11 +513,26 @@ pub fn check(s: &Settings) -> Option<String> {
     if !AUDIO_KBPS.contains(&c.audio.kbps) {
         return bad("audio kbps", "96, 128, 160 or 192");
     }
-    if ![c.audio.game_gain, c.audio.mic_gain, c.audio.discord_gain]
+    if ![c.audio.game_gain, c.audio.mic_gain]
         .iter()
         .all(|g| GAIN_RANGE.contains(g))
     {
         return bad("gain", "0.0-4.0");
+    }
+    for (i, src) in c.audio.extra_sources.iter().enumerate() {
+        let n = i + 1;
+        if !GAIN_RANGE.contains(&src.gain) {
+            return bad("gain", "0.0-4.0");
+        }
+        if src.name.trim().is_empty() {
+            return Some(format!("第 {n} 個額外音訊來源的名稱不可空白"));
+        }
+        if src.enabled && src.exe.iter().all(|e| e.trim().is_empty()) {
+            return Some(format!(
+                "已啟用的額外音訊來源「{}」至少需要一個 exe 名稱",
+                src.name.trim()
+            ));
+        }
     }
     if !OFFSET_RANGE.contains(&c.audio.offset_ms) {
         return bad("audio offset", "-300 to 300 ms");
@@ -485,19 +595,32 @@ mod tests {
             (9, 0, 192, 0)
         );
         assert_eq!(s.clips_dir, base.join("clips"));
-        assert!(!s.cfg.audio.discord);
-        assert_eq!(s.cfg.audio.discord_gain, 1.0);
+        assert!(s.cfg.audio.mic_device.is_empty());
+        assert!(s.cfg.audio.extra_sources.is_empty());
     }
 
     #[test]
-    fn discord_audio_settings_parse() {
+    fn extra_audio_sources_and_legacy_discord_parse() {
         let (s, w) = parse(
             "[audio]\ndiscord = true\ndiscord_gain = 1.5\n",
             Path::new("x"),
         );
         assert!(w.is_empty(), "{w:?}");
-        assert!(s.cfg.audio.discord);
-        assert_eq!(s.cfg.audio.discord_gain, 1.5);
+        assert_eq!(s.cfg.audio.extra_sources.len(), 1);
+        assert_eq!(s.cfg.audio.extra_sources[0].name, "Discord");
+        assert!(s.cfg.audio.extra_sources[0].enabled);
+        assert_eq!(s.cfg.audio.extra_sources[0].gain, 1.5);
+
+        let (s2, w2) = parse(
+            "[audio]\nmic_device = \"{dev-1}\"\n[[audio.source]]\nname = \"Spotify\"\nexe = [\"Spotify.exe\"]\nenabled = true\ngain = 0.8\n",
+            Path::new("x"),
+        );
+        assert!(w2.is_empty(), "{w2:?}");
+        assert_eq!(s2.cfg.audio.mic_device, "{dev-1}");
+        assert_eq!(s2.cfg.audio.extra_sources.len(), 1);
+        assert_eq!(s2.cfg.audio.extra_sources[0].name, "Spotify");
+        assert_eq!(s2.cfg.audio.extra_sources[0].exe, vec!["Spotify.exe"]);
+        assert_eq!(s2.cfg.audio.extra_sources[0].gain, 0.8);
     }
 
     #[test]
@@ -570,6 +693,13 @@ mod tests {
         s.cfg.height = 1080;
         s.cfg.fps = 30;
         s.cfg.audio.game_gain = 1.5;
+        s.cfg.audio.mic_device = "{0.0.1.00000000}.{mic-test}".into();
+        s.cfg.audio.extra_sources.push(ExtraAudioSource {
+            name: "Spotify".into(),
+            exe: vec!["Spotify.exe".into()],
+            enabled: true,
+            gain: 0.7,
+        });
         s.cfg.audio.offset_ms = -40;
         s.save_key = 8;
         s.quit_key = 12;

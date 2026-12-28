@@ -71,7 +71,7 @@ impl GameForm {
     }
 }
 
-fn split_words(text: &str) -> Vec<String> {
+pub(super) fn split_words(text: &str) -> Vec<String> {
     text.split([',', '，', ';', '；', '\n'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
