@@ -2,14 +2,15 @@
 //! 16:9 screen grid fallback, quick position presets, and drag-to-move / resize handles.
 
 use super::form::{fmt_roi, fmt_rois, parse_opt_roi, parse_rois, split_words, GameForm};
-use super::{Editor, ROI_IMAGE, ROI_PICKER};
+use super::{wake, Editor, ROI_IMAGE, ROI_PICKER};
 use crate::detect::match_detect::Roi;
-use crate::detect::windows as detect;
+use crate::detect::windows::{self as detect, RgbaImage, SnapshotError};
 use cpui::{
     Bitmap, Color, CursorIcon, FileDialog, Font, IconName, Painter, Rect, Response, Side, Sizing,
     Ui,
 };
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
 
 const SHEET_WIDTH: f32 = 720.0;
 
@@ -168,6 +169,13 @@ enum SheetAction {
     Close,
 }
 
+struct CaptureResult {
+    game_id: String,
+    exes: Vec<String>,
+    silent: bool,
+    result: Result<RgbaImage, SnapshotError>,
+}
+
 #[derive(Default)]
 pub(super) struct RoiPicker {
     open: bool,
@@ -178,6 +186,32 @@ pub(super) struct RoiPicker {
     backdrop_game: String,
     avail_w: f32,
     hint: String,
+    capture_rx: Option<Receiver<CaptureResult>>,
+}
+
+fn snapshot_error_hint(err: SnapshotError, exes: &[String]) -> String {
+    match err {
+        SnapshotError::NoExeConfigured => {
+            "尚未填寫此遊戲的 exe 名稱，請先填入後再擷取，或改用「載入截圖…」。".into()
+        }
+        SnapshotError::ProcessNotRunning => {
+            let list = exes.join(", ");
+            format!(
+                "找不到執行中的遊戲處理程序（{list}）。請確認遊戲已開啟且上方「exe 名稱」正確。"
+            )
+        }
+        SnapshotError::NoWindow => {
+            "偵測到遊戲處理程序正在執行，但尚未出現遊戲視窗；請等遊戲載入完成後再試。".into()
+        }
+        SnapshotError::WindowMinimized => {
+            "遊戲視窗目前為最小化且尚無已擷取畫面。請先切回遊戲畫面一下再回來擷取，或改用「載入截圖…」。"
+                .into()
+        }
+        SnapshotError::CaptureBlocked => {
+            "遊戲畫面目前被其他視窗遮擋或無法直接擷取。請先切回遊戲畫面一下再回來擷取，或改用「載入截圖…」。"
+                .into()
+        }
+    }
 }
 
 impl RoiPicker {
@@ -188,7 +222,64 @@ impl RoiPicker {
         self.rois.push(roi);
     }
 
+    pub(super) fn cancel_capture(&mut self) {
+        self.capture_rx = None;
+    }
+
+    fn start_capture(&mut self, game_id: String, exes: Vec<String>, silent: bool) {
+        self.cancel_capture();
+        if !silent {
+            self.hint.clear();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.capture_rx = Some(rx);
+        let spawned = std::thread::Builder::new()
+            .name("roi-capture".into())
+            .spawn(move || {
+                let result = detect::capture_exe_snapshot_detailed(&exes);
+                let _ = tx.send(CaptureResult {
+                    game_id,
+                    exes,
+                    silent,
+                    result,
+                });
+                wake();
+            });
+        if spawned.is_err() {
+            self.capture_rx = None;
+            if !silent {
+                self.hint = "無法啟動擷取執行緒，請稍後再試或改用「載入截圖…」。".into();
+            }
+        }
+    }
+
+    pub(super) fn poll(&mut self) {
+        let Some(rx) = &self.capture_rx else {
+            return;
+        };
+        if let Ok(done) = rx.try_recv() {
+            self.capture_rx = None;
+            match done.result {
+                Ok(img) => {
+                    if let Some(bmp) = Bitmap::from_rgba(img.width, img.height, img.rgba) {
+                        self.backdrop = Some(bmp);
+                        self.backdrop_game = done.game_id;
+                        self.hint.clear();
+                    } else if !done.silent {
+                        self.hint = "擷取到的畫面格式異常，請再試一次或改用「載入截圖…」。".into();
+                    }
+                }
+                Err(err) => {
+                    if !done.silent {
+                        self.hint = snapshot_error_hint(err, &done.exes);
+                    }
+                }
+            }
+        }
+    }
+
     fn close(&mut self, ui: &mut Ui<'_>) {
+        self.cancel_capture();
         self.open = false;
         self.drag = None;
         ui.close_dialog(ROI_PICKER);
@@ -540,13 +631,19 @@ impl Editor {
         let game_id = self.selected_game_id();
         if self.roi_picker.backdrop_game != game_id {
             self.roi_picker.backdrop = None;
-            self.roi_picker.backdrop_game = game_id;
+            self.roi_picker.backdrop_game = game_id.clone();
         }
         self.roi_picker.open = true;
         self.roi_picker.field = field;
         self.roi_picker.rois = field.read(&self.form);
         self.roi_picker.drag = None;
         self.roi_picker.hint.clear();
+        if self.roi_picker.backdrop.is_none() {
+            let exes = split_words(&self.form.exe);
+            if !exes.is_empty() {
+                self.roi_picker.start_capture(game_id, exes, true);
+            }
+        }
         ui.open_dialog(ROI_PICKER);
     }
 
@@ -557,6 +654,7 @@ impl Editor {
         if let Some([path]) = ui.file_dialog_result(ROI_IMAGE) {
             match load_bitmap(path) {
                 Ok(bmp) => {
+                    self.roi_picker.cancel_capture();
                     self.roi_picker.backdrop = Some(bmp);
                     self.roi_picker.backdrop_game = self.selected_game_id();
                     self.roi_picker.hint.clear();
@@ -606,10 +704,17 @@ impl Editor {
                                     .filter("圖片檔案", &["png", "jpg", "jpeg", "bmp", "webp"]),
                             );
                         }
+                        let capturing = self.roi_picker.capture_rx.is_some();
+                        let capture_label = if capturing {
+                            "擷取中…"
+                        } else {
+                            "擷取遊戲畫面"
+                        };
                         if ui
-                            .button("擷取遊戲畫面")
+                            .button(capture_label)
                             .outline()
                             .icon(IconName::Camera)
+                            .disabled(capturing)
                             .clicked()
                         {
                             action = Some(SheetAction::Capture);
@@ -765,20 +870,8 @@ impl Editor {
         match action {
             Some(SheetAction::Capture) => {
                 let exes = split_words(&self.form.exe);
-                match detect::capture_exe_snapshot(&exes)
-                    .and_then(|img| Bitmap::from_rgba(img.width, img.height, img.rgba))
-                {
-                    Some(bmp) => {
-                        self.roi_picker.backdrop = Some(bmp);
-                        self.roi_picker.backdrop_game = self.selected_game_id();
-                        self.roi_picker.hint.clear();
-                    }
-                    None => {
-                        self.roi_picker.hint =
-                            "找不到可擷取的執行中遊戲視窗（若遊戲為獨佔全螢幕，請改用「載入截圖…」）。"
-                                .into();
-                    }
-                }
+                let game_id = self.selected_game_id();
+                self.roi_picker.start_capture(game_id, exes, false);
             }
             Some(SheetAction::ClearBackdrop) => {
                 self.roi_picker.backdrop = None;

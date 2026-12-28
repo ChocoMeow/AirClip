@@ -227,6 +227,7 @@ impl Session {
             let a = capture::CaptureArgs {
                 gpu: gpu.clone(),
                 hwnd,
+                target_pid: audio_pid,
                 aspect: src_w as f64 / src_h as f64,
                 out_w,
                 out_h,

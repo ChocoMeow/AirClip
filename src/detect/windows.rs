@@ -1,13 +1,16 @@
-//! Finds a running game and its main window, and lists open windows with previews for the
-//! Settings picker. Uses process snapshots, window enumeration, and PrintWindow/GDI only;
-//! no handle to any game process is ever opened.
+//! Finds a running game and its main window, captures game snapshots for the ROI picker,
+//! and lists open windows with previews for the Settings picker. Uses process snapshots,
+//! window enumeration, DXGI desktop duplication, and PrintWindow/GDI only; no WGC is used
+//! and no handle to any game process with memory/inject permissions is ever opened.
 
 use crate::config::games::Game;
+use crate::media::capture;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::time::Duration;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
     SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -59,33 +62,130 @@ pub struct OpenWindow {
     pub icon: Option<RgbaImage>,
 }
 
+/// Why capturing a game snapshot for the ROI picker failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SnapshotError {
+    NoExeConfigured,
+    ProcessNotRunning,
+    NoWindow,
+    WindowMinimized,
+    CaptureBlocked,
+}
+
 struct Search {
     pids: Vec<u32>,
-    best: Option<(i64, HWND, i32, i32)>,
+    uwp_host_pids: Vec<u32>,
+    min_w: i32,
+    min_h: i32,
+    best: Option<(i64, HWND, u32, i32, i32)>,
+    best_minimized: Option<(i64, HWND, u32, i32, i32)>,
+    has_minimized: bool,
+}
+
+struct UwpChildPidLookup<'a> {
+    wanted: &'a [u32],
+    matched_pid: Option<u32>,
+}
+
+unsafe extern "system" fn find_matching_uwp_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam points to a live UwpChildPidLookup for the duration of EnumChildWindows.
+    let state = unsafe { &mut *(lparam.0 as *mut UwpChildPidLookup<'_>) };
+    let mut pid = 0;
+    // SAFETY: plain window query.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid != 0 && state.wanted.contains(&pid) {
+        state.matched_pid = Some(pid);
+        return false.into();
+    }
+    true.into()
 }
 
 unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: lparam is the address of the Search owned by find_window for the duration of EnumWindows.
     let s = unsafe { &mut *(lparam.0 as *mut Search) };
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if !s.pids.contains(&pid) || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() {
             return true.into();
         }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let matched_pid = if s.pids.contains(&pid) {
+            Some(pid)
+        } else if s.uwp_host_pids.contains(&pid) {
+            let mut lookup = UwpChildPidLookup {
+                wanted: &s.pids,
+                matched_pid: None,
+            };
+            let _ = EnumChildWindows(
+                Some(hwnd),
+                Some(find_matching_uwp_child),
+                LPARAM(&mut lookup as *mut UwpChildPidLookup<'_> as isize),
+            );
+            lookup.matched_pid
+        } else {
+            None
+        };
+        let Some(matched_pid) = matched_pid else {
+            return true.into();
+        };
         if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
             return true.into(); // owned popups are not the main window
         }
+        if IsIconic(hwnd).as_bool() {
+            s.has_minimized = true;
+            if let Some(r) = normal_rect(hwnd) {
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                let area = w as i64 * h as i64;
+                if w >= s.min_w && h >= s.min_h && s.best_minimized.is_none_or(|b| area > b.0) {
+                    s.best_minimized = Some((area, hwnd, matched_pid, w, h));
+                }
+            }
+            return true.into();
+        }
+        if is_cloaked(hwnd) {
+            s.has_minimized = true;
+            return true.into();
+        }
         let mut r = RECT::default();
-        if GetWindowRect(hwnd, &mut r).is_ok() {
+        let mut client = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_ok() && GetClientRect(hwnd, &mut client).is_ok() {
             let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let (cw, ch) = (client.right - client.left, client.bottom - client.top);
             let area = w as i64 * h as i64;
-            if w >= 640 && h >= 360 && s.best.is_none_or(|b| area > b.0) {
-                s.best = Some((area, hwnd, w, h));
+            if w >= s.min_w && h >= s.min_h && cw >= s.min_w && ch >= s.min_h {
+                if s.best.is_none_or(|b| area > b.0) {
+                    s.best = Some((area, hwnd, matched_pid, w, h));
+                }
+            } else if w <= 0 || h <= 0 || cw <= 0 || ch <= 0 {
+                s.has_minimized = true;
             }
         }
     }
     true.into()
+}
+
+/// Match a configured exe pattern against a running process filename (case-insensitive,
+/// tolerating omitted `.exe` suffix or an accidentally pasted full path).
+pub(crate) fn exe_matches(pattern: &str, proc_exe: &str) -> bool {
+    let raw = pattern.trim().trim_matches('"');
+    let name = raw.rsplit(['\\', '/']).next().unwrap_or(raw).trim();
+    if name.is_empty() {
+        return false;
+    }
+    if name.eq_ignore_ascii_case(proc_exe) {
+        return true;
+    }
+    if !name.contains('.') {
+        if let Some(stem) = proc_exe
+            .len()
+            .checked_sub(4)
+            .filter(|&i| proc_exe[i..].eq_ignore_ascii_case(".exe"))
+            .map(|i| &proc_exe[..i])
+        {
+            return name.eq_ignore_ascii_case(stem);
+        }
+    }
+    false
 }
 
 fn each_process(mut visit: impl FnMut(&str, u32, u32)) {
@@ -132,7 +232,7 @@ fn process_ids(games: &[Game]) -> Vec<(usize, Vec<u32>)> {
     let mut found: Vec<(usize, Vec<u32>)> = Vec::new();
     each_process(|exe, pid, _| {
         for &(i, names) in &wanted {
-            if names.iter().any(|n| n.eq_ignore_ascii_case(exe)) {
+            if names.iter().any(|n| exe_matches(n, exe)) {
                 match found.iter_mut().find(|f| f.0 == i) {
                     Some(f) => f.1.push(pid),
                     None => found.push((i, vec![pid])),
@@ -149,26 +249,62 @@ fn matching_procs(exes: &[String]) -> Vec<(u32, u32)> {
     }
     let mut procs = Vec::new();
     each_process(|exe, pid, parent| {
-        if exes
-            .iter()
-            .any(|e| !e.trim().is_empty() && e.trim().eq_ignore_ascii_case(exe))
-        {
+        if exes.iter().any(|e| exe_matches(e, exe)) {
             procs.push((pid, parent));
         }
     });
     procs
 }
 
-fn largest_window(pids: Vec<u32>) -> Option<(HWND, i32, i32)> {
+fn uwp_host_pids() -> Vec<u32> {
+    let mut hosts = Vec::new();
+    each_process(|exe, pid, _| {
+        if exe.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+            hosts.push(pid);
+        }
+    });
+    hosts
+}
+
+struct WindowSearch {
+    visible: Option<(HWND, u32, i32, i32)>,
+    minimized: Option<(HWND, u32, i32, i32)>,
+    has_minimized: bool,
+}
+
+fn search_windows(pids: Vec<u32>, min_w: i32, min_h: i32) -> WindowSearch {
     if pids.is_empty() {
-        return None;
+        return WindowSearch {
+            visible: None,
+            minimized: None,
+            has_minimized: false,
+        };
     }
-    let mut s = Search { pids, best: None };
+    let mut s = Search {
+        pids,
+        uwp_host_pids: uwp_host_pids(),
+        min_w,
+        min_h,
+        best: None,
+        best_minimized: None,
+        has_minimized: false,
+    };
     // SAFETY: s outlives the synchronous EnumWindows call.
     unsafe {
         let _ = EnumWindows(Some(visit), LPARAM(&mut s as *mut Search as isize));
     }
-    s.best.map(|(_, hwnd, w, h)| (hwnd, w, h))
+    WindowSearch {
+        visible: s.best.map(|(_, hwnd, pid, w, h)| (hwnd, pid, w, h)),
+        minimized: s
+            .best_minimized
+            .map(|(_, hwnd, pid, w, h)| (hwnd, pid, w, h)),
+        has_minimized: s.has_minimized,
+    }
+}
+
+fn largest_window(pids: Vec<u32>) -> Option<(HWND, u32, i32, i32)> {
+    let found = search_windows(pids, 640, 360);
+    found.visible.or(found.minimized)
 }
 
 /// Root process matching any name in `exes` (parent is not in the matched set), so
@@ -183,11 +319,216 @@ pub fn root_pid_for_exes(exes: &[String]) -> Option<u32> {
         .map(|p| p.0)
 }
 
-/// Capture a preview snapshot (up to 1280×720) of the largest visible window matching `exes`.
-pub fn capture_exe_snapshot(exes: &[String]) -> Option<RgbaImage> {
-    let pids = matching_procs(exes).into_iter().map(|p| p.0).collect();
-    let (hwnd, width, height) = largest_window(pids)?;
-    capture_window_image(hwnd, width, height, 1280, 720)
+fn rect_overlap_ratio(target: RECT, cover: RECT) -> f32 {
+    let tw = (target.right - target.left).max(0) as i64;
+    let th = (target.bottom - target.top).max(0) as i64;
+    let total = tw * th;
+    if total <= 0 {
+        return 0.0;
+    }
+    let ix0 = target.left.max(cover.left);
+    let iy0 = target.top.max(cover.top);
+    let ix1 = target.right.min(cover.right);
+    let iy1 = target.bottom.min(cover.bottom);
+    let iw = (ix1 - ix0).max(0) as i64;
+    let ih = (iy1 - iy0).max(0) as i64;
+    (iw * ih) as f32 / total as f32
+}
+
+fn normal_rect(hwnd: HWND) -> Option<RECT> {
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain window placement query.
+    unsafe { GetWindowPlacement(hwnd, &mut wp).ok()? };
+    Some(wp.rcNormalPosition)
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: plain DWM attribute query.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+enum Occlusion {
+    /// Only AirClip's own windows (if any) overlap `target` above it in Z-order.
+    Clear(Vec<HWND>),
+    /// Another application window or desktop shell covers `target`, so DXGI desktop duplication
+    /// would capture that window/desktop instead of the game.
+    BlockedByOther,
+}
+
+/// Inspects visible top-level windows above `target` in Z-order. Returns `BlockedByOther` if any
+/// non-AirClip, non-game window covers a meaningful portion of `target` (preventing DXGI from
+/// capturing the desktop or another app instead of the game).
+fn inspect_occlusion(target: HWND, game_pids: &[u32]) -> Occlusion {
+    if is_cloaked(target) {
+        return Occlusion::BlockedByOther;
+    }
+    let mut self_windows = Vec::new();
+    // SAFETY: plain Z-order and window attribute queries.
+    unsafe {
+        let mut target_rect = RECT::default();
+        if GetWindowRect(target, &mut target_rect).is_err() {
+            return Occlusion::BlockedByOther;
+        }
+        let my_pid = GetCurrentProcessId();
+        let mut cur = target;
+        let mut steps = 0;
+        while steps < 512 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                break;
+            };
+            if prev.0.is_null() || prev == cur {
+                break;
+            }
+            cur = prev;
+            steps += 1;
+            if !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() || is_cloaked(cur) {
+                continue;
+            }
+            let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TRANSPARENT.0) != 0 {
+                continue;
+            }
+            // Ignore floating overlays / tool windows (e.g. NVIDIA/Discord/Xbox overlays).
+            if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0
+                && (ex & WS_EX_APPWINDOW.0) == 0
+            {
+                continue;
+            }
+            if (ex & WS_EX_LAYERED.0) != 0 {
+                let mut alpha = 255u8;
+                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                if GetLayeredWindowAttributes(cur, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                    && (flags.0 & LWA_ALPHA.0) != 0
+                    && alpha < 16
+                {
+                    continue;
+                }
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(cur, &mut r).is_err() {
+                continue;
+            }
+            let overlap = rect_overlap_ratio(target_rect, r);
+            if overlap <= 0.05 {
+                continue;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(cur, Some(&mut pid));
+            if pid == my_pid {
+                self_windows.push(cur);
+            } else if !game_pids.contains(&pid) && overlap > 0.08 {
+                return Occlusion::BlockedByOther;
+            }
+        }
+    }
+    Occlusion::Clear(self_windows)
+}
+
+/// Temporarily hides AirClip's own Settings windows from DXGI Desktop Duplication while keeping
+/// them visible on screen with zero flicker (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004+ / 11),
+/// then restores `WDA_NONE` on drop.
+struct ExcludeSelfGuard {
+    hwnds: Vec<HWND>,
+}
+
+impl ExcludeSelfGuard {
+    fn exclude(windows: &[HWND]) -> Option<Self> {
+        if windows.is_empty() {
+            return Some(Self { hwnds: Vec::new() });
+        }
+        let mut excluded = Vec::with_capacity(windows.len());
+        // SAFETY: `windows` only contains top-level HWNDs owned by this process.
+        unsafe {
+            for &hwnd in windows {
+                if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() {
+                    excluded.push(hwnd);
+                } else {
+                    for &done in &excluded {
+                        let _ = SetWindowDisplayAffinity(done, WDA_NONE);
+                    }
+                    return None;
+                }
+            }
+            // Wait two DWM composition frames so DXGI sees the game cleanly behind our Settings UI.
+            if DwmFlush().is_err() || DwmFlush().is_err() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        Some(Self { hwnds: excluded })
+    }
+}
+
+impl Drop for ExcludeSelfGuard {
+    fn drop(&mut self) {
+        // SAFETY: restoring normal display affinity on windows we modified above.
+        unsafe {
+            for &hwnd in &self.hwnds {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            }
+        }
+    }
+}
+
+/// Capture a preview snapshot (up to 1280×720) of a running game matching `exes` using pure DXGI
+/// desktop duplication (never WGC) plus `PrintWindow` fallback, with detailed failure diagnostics.
+///
+/// Prefers the active recording session's un-occluded last frame, then grabs a live DXGI frame
+/// (excluding AirClip's own Settings window via `WDA_EXCLUDEFROMCAPTURE` when no other window
+/// covers the game), then `PrintWindow`.
+pub fn capture_exe_snapshot_detailed(exes: &[String]) -> Result<RgbaImage, SnapshotError> {
+    if exes.iter().all(|e| e.trim().is_empty()) {
+        return Err(SnapshotError::NoExeConfigured);
+    }
+    let pids: Vec<u32> = matching_procs(exes).into_iter().map(|p| p.0).collect();
+    if pids.is_empty() {
+        return Err(SnapshotError::ProcessNotRunning);
+    }
+
+    if let Some(img) = capture::snapshot_active_session(&pids, 1280, 720, false) {
+        return Ok(img);
+    }
+
+    let search = search_windows(pids.clone(), 320, 200);
+    if let Some((hwnd, _, width, height)) = search.visible {
+        let occlusion = if unsafe { GetForegroundWindow() == hwnd } {
+            Occlusion::Clear(Vec::new())
+        } else {
+            inspect_occlusion(hwnd, &pids)
+        };
+        if let Occlusion::Clear(self_windows) = occlusion {
+            if let Some(_guard) = ExcludeSelfGuard::exclude(&self_windows) {
+                if let Some(img) = capture::snapshot_active_session(&pids, 1280, 720, true) {
+                    return Ok(img);
+                }
+                if let Some(img) = capture::capture_window_dxgi(hwnd.0 as isize, 1280, 720) {
+                    return Ok(img);
+                }
+            }
+        }
+        if let Some(img) = capture_window_image(hwnd, width, height, 1280, 720) {
+            return Ok(img);
+        }
+        return Err(SnapshotError::CaptureBlocked);
+    }
+
+    if search.has_minimized {
+        Err(SnapshotError::WindowMinimized)
+    } else {
+        Err(SnapshotError::NoWindow)
+    }
 }
 
 /// First enabled game (in games.toml order) that is running and has a usable window.
@@ -195,10 +536,7 @@ pub fn find(games: &[Game]) -> Option<Found> {
     let mut by_game = process_ids(games);
     by_game.sort_by_key(|g| g.0);
     for (game, pids) in by_game {
-        if let Some((hwnd, width, height)) = largest_window(pids) {
-            let mut pid = 0;
-            // SAFETY: plain query.
-            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if let Some((hwnd, pid, width, height)) = largest_window(pids) {
             return Some(Found {
                 game,
                 pid,
@@ -271,16 +609,7 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
             return true.into();
         }
-        let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast(),
-            size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-        {
+        if is_cloaked(hwnd) {
             return true.into();
         }
 
@@ -318,16 +647,9 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
         let minimized = IsIconic(hwnd).as_bool();
         let (width, height) = if minimized {
-            let mut wp = WINDOWPLACEMENT {
-                length: size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
-                let r = wp.rcNormalPosition;
+            normal_rect(hwnd).map_or((0, 0), |r| {
                 ((r.right - r.left).max(0), (r.bottom - r.top).max(0))
-            } else {
-                (0, 0)
-            }
+            })
         } else {
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r).is_err() {
@@ -459,6 +781,40 @@ fn bgra_to_opaque_rgba(bgra: &[u8]) -> Option<Vec<u8>> {
     has_signal.then_some(rgba)
 }
 
+/// CPU fallback downscale from strided BGRA into tight opaque RGBA (rejects all-black frames).
+pub(crate) fn downscale_bgra_to_rgba(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    row_pitch: usize,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || row_pitch < (src_w as usize) * 4 {
+        return None;
+    }
+    let needed = row_pitch.checked_mul(src_h as usize)?;
+    if bgra.len() < needed {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 4);
+    let mut has_signal = false;
+    for dy in 0..dst_h {
+        let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize;
+        let row = &bgra[sy * row_pitch..];
+        for dx in 0..dst_w {
+            let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize;
+            let off = sx * 4;
+            let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
+            if r != 0 || g != 0 || b != 0 {
+                has_signal = true;
+            }
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    has_signal.then_some(rgba)
+}
+
 fn capture_window_image(
     hwnd: HWND,
     src_w: i32,
@@ -471,46 +827,49 @@ fn capture_window_image(
     }
     let (sw, sh) = (src_w as u32, src_h as u32);
     let mut full = DibSurface::new(sw, sh)?;
-    full.bytes_mut().fill(0);
-    // SAFETY: PrintWindow writes into our memory DC without opening any process handle.
-    let captured = unsafe {
-        PrintWindow(hwnd, full.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
-            || PrintWindow(hwnd, full.dc, PRINT_WINDOW_FLAGS(0)).as_bool()
-    };
-    if !captured {
-        return None;
-    }
     let (tw, th) = fit_size(sw, sh, max_w, max_h);
     let dst = DibSurface::new(tw, th)?;
-    // SAFETY: both memory DCs and bitmaps are valid for the duration of StretchBlt.
-    unsafe {
-        let _ = SetStretchBltMode(dst.dc, HALFTONE);
-        let _ = SetBrushOrgEx(dst.dc, 0, 0, None);
-        let ok = StretchBlt(
-            dst.dc,
-            0,
-            0,
-            tw as i32,
-            th as i32,
-            Some(full.dc),
-            0,
-            0,
-            src_w,
-            src_h,
-            SRCCOPY,
-        )
-        .as_bool();
-        if !ok {
-            return None;
+
+    for flag in [PW_RENDERFULLCONTENT, 0] {
+        full.bytes_mut().fill(0);
+        // SAFETY: PrintWindow writes into our memory DC without opening any process handle.
+        let captured = unsafe { PrintWindow(hwnd, full.dc, PRINT_WINDOW_FLAGS(flag)).as_bool() };
+        if !captured {
+            continue;
         }
-        let _ = GdiFlush();
+        // SAFETY: both memory DCs and bitmaps are valid for the duration of StretchBlt.
+        let blt_ok = unsafe {
+            let _ = SetStretchBltMode(dst.dc, HALFTONE);
+            let _ = SetBrushOrgEx(dst.dc, 0, 0, None);
+            let ok = StretchBlt(
+                dst.dc,
+                0,
+                0,
+                tw as i32,
+                th as i32,
+                Some(full.dc),
+                0,
+                0,
+                src_w,
+                src_h,
+                SRCCOPY,
+            )
+            .as_bool();
+            let _ = GdiFlush();
+            ok
+        };
+        if !blt_ok {
+            continue;
+        }
+        if let Some(rgba) = bgra_to_opaque_rgba(dst.bytes()) {
+            return Some(RgbaImage {
+                width: tw,
+                height: th,
+                rgba,
+            });
+        }
     }
-    let rgba = bgra_to_opaque_rgba(dst.bytes())?;
-    Some(RgbaImage {
-        width: tw,
-        height: th,
-        rgba,
-    })
+    None
 }
 
 fn window_hicon(hwnd: HWND) -> Option<HICON> {
@@ -675,7 +1034,7 @@ pub fn resolve_game_icon(icon_exe: &str, exes: &[String]) -> (Option<String>, Op
     let img = discovered
         .as_deref()
         .and_then(icon_from_exe)
-        .or_else(|| largest_window(pids).and_then(|(hwnd, _, _)| capture_icon(hwnd)));
+        .or_else(|| largest_window(pids).and_then(|(hwnd, _, _, _)| capture_icon(hwnd)));
     (discovered, img)
 }
 
@@ -739,5 +1098,53 @@ mod tests {
         assert!(bgra_to_opaque_rgba(&[0u8; 16]).is_none());
         let ok = bgra_to_opaque_rgba(&[10, 20, 30, 0]).unwrap();
         assert_eq!(ok, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn exe_matching_handles_case_omitted_suffix_and_paths() {
+        assert!(exe_matches("r5apex_dx12.exe", "R5Apex_DX12.EXE"));
+        assert!(exe_matches("r5apex_dx12", "r5apex_dx12.exe"));
+        assert!(exe_matches(
+            r#""C:\Games\Apex\r5apex_dx12.exe""#,
+            "r5apex_dx12.exe"
+        ));
+        assert!(!exe_matches("", "r5apex_dx12.exe"));
+        assert!(!exe_matches("r5apex.exe", "r5apex_dx12.exe"));
+    }
+
+    #[test]
+    fn rect_overlap_ratio_measures_occlusion() {
+        let game = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let other_monitor = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let half = RECT {
+            left: 0,
+            top: 0,
+            right: 960,
+            bottom: 1080,
+        };
+        assert_eq!(rect_overlap_ratio(game, other_monitor), 0.0);
+        assert!((rect_overlap_ratio(game, half) - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn downscale_bgra_cpu_samples_and_rejects_black() {
+        assert!(downscale_bgra_to_rgba(&[0u8; 64], 4, 4, 16, 2, 2).is_none());
+        let mut buf = vec![0u8; 4 * 4 * 4];
+        for px in buf.as_chunks_mut::<4>().0 {
+            *px = [10, 20, 30, 0];
+        }
+        let rgba = downscale_bgra_to_rgba(&buf, 4, 4, 16, 2, 2).unwrap();
+        assert_eq!(rgba.len(), 2 * 2 * 4);
+        assert_eq!(&rgba[..4], &[30, 20, 10, 255]);
     }
 }

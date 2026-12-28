@@ -439,7 +439,9 @@ impl Editor {
 
     fn draw(&mut self, ui: &mut Ui<'_>) {
         self.picker.poll();
+        self.roi_picker.poll();
         if std::mem::take(&mut self.hide_after_frame) {
+            self.roi_picker.cancel_capture();
             ui.hide_window();
         }
         self.draw_window_picker(ui);
@@ -485,6 +487,7 @@ impl Editor {
             ui.close_dialog(UNSAVED);
         } else if hide {
             self.confirm_close = false;
+            self.roi_picker.cancel_capture();
             ui.close_dialog(UNSAVED);
             ui.hide_window();
         }

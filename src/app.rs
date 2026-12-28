@@ -555,6 +555,9 @@ impl App {
 
     fn tick_inner(&mut self) -> Flow {
         if let Some(s) = &self.session {
+            if self.fails > 0 && s.frame_age_secs().is_some() {
+                self.fails = 0;
+            }
             if !self.auto_saved
                 && self
                     .opts
@@ -590,6 +593,7 @@ impl App {
                             5
                         }
                     };
+                    self.candidate = None;
                     self.cooldown_until = Instant::now() + Duration::from_secs(delay);
                     self.set_timer(1000);
                     self.give_up_if_needed();
@@ -597,7 +601,7 @@ impl App {
             }
             return Flow::Continue;
         }
-        if self.paused || Instant::now() < self.cooldown_until || !self.ticks.is_multiple_of(2) {
+        if self.paused || Instant::now() < self.cooldown_until {
             return Flow::Continue;
         }
 
