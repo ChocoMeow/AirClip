@@ -138,6 +138,7 @@ impl App {
                 id: exe.trim_end_matches(".exe").to_string(),
                 name: exe.clone(),
                 exe: vec![exe.clone()],
+                icon_exe: String::new(),
                 enabled: true,
                 match_record: Default::default(),
             }],

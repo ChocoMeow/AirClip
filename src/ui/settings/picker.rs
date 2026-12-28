@@ -129,13 +129,18 @@ impl Editor {
                 }
                 let id = suggest_game_id(&window.exe, &self.draft.games, None);
                 let name = suggest_game_name(&window.title, &window.exe);
-                self.draft.games.push(Game {
+                let game = Game {
                     id,
                     name: name.clone(),
                     exe: vec![window.exe.clone()],
+                    icon_exe: window.exe_path.clone(),
                     enabled: true,
                     match_record: MatchRule::starter(),
-                });
+                };
+                if let Some(bmp) = rgba_to_bitmap(window.icon.as_ref()) {
+                    self.game_icons.insert(Self::game_icon_key(&game), bmp);
+                }
+                self.draft.games.push(game);
                 self.page = Page::Games;
                 self.selected = self.draft.games.len() - 1;
                 self.show_selected();
@@ -158,6 +163,13 @@ impl Editor {
                 }
                 game.name = suggested_name.clone();
                 game.exe = vec![window.exe.clone()];
+                if !window.exe_path.is_empty() {
+                    game.icon_exe = window.exe_path.clone();
+                }
+                let icon_key = Self::game_icon_key(game);
+                if let Some(bmp) = rgba_to_bitmap(window.icon.as_ref()) {
+                    self.game_icons.insert(icon_key, bmp);
+                }
                 self.show_selected();
                 self.status = format!(
                     "已套用視窗「{suggested_name}」（{}），按「儲存」後套用。",

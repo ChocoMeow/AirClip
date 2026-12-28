@@ -5,17 +5,22 @@
 use crate::config::games::Game;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
     SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const PW_RENDERFULLCONTENT: u32 = 2;
@@ -46,6 +51,7 @@ pub struct RgbaImage {
 pub struct OpenWindow {
     pub title: String,
     pub exe: String,
+    pub exe_path: String,
     pub width: i32,
     pub height: i32,
     pub minimized: bool,
@@ -228,6 +234,7 @@ unsafe extern "system" fn find_uwp_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
 struct WindowCandidate {
     hwnd: HWND,
+    pid: u32,
     title: String,
     exe: String,
     width: i32,
@@ -335,6 +342,7 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
         c.out.push(WindowCandidate {
             hwnd,
+            pid,
             title,
             exe,
             width,
@@ -544,12 +552,11 @@ fn window_hicon(hwnd: HWND) -> Option<HICON> {
     (class_icon != 0).then_some(HICON(class_icon as *mut c_void))
 }
 
-fn capture_icon(hwnd: HWND) -> Option<RgbaImage> {
-    let hicon = window_hicon(hwnd)?;
+fn hicon_to_rgba(hicon: HICON) -> Option<RgbaImage> {
     let size = ICON_SIZE as u32;
     let mut black = DibSurface::new(size, size)?;
     black.bytes_mut().fill(0);
-    // SAFETY: DrawIconEx draws into our DIB surface; hicon is owned by the target window/class.
+    // SAFETY: DrawIconEx draws into our DIB surface using a valid HICON.
     unsafe {
         if DrawIconEx(
             black.dc, 0, 0, hicon, ICON_SIZE, ICON_SIZE, 0, None, DI_NORMAL,
@@ -605,6 +612,73 @@ fn capture_icon(hwnd: HWND) -> Option<RgbaImage> {
     })
 }
 
+fn capture_icon(hwnd: HWND) -> Option<RgbaImage> {
+    hicon_to_rgba(window_hicon(hwnd)?)
+}
+
+fn process_exe_path(pid: u32) -> Option<String> {
+    // SAFETY: limited read-only query; fails cleanly if a protected process denies access.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+fn icon_from_exe(path: &str) -> Option<RgbaImage> {
+    let path = path.trim();
+    if path.is_empty() || !std::path::Path::new(path).is_file() {
+        return None;
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: SHGetFileInfoW reads only the file on disk; we destroy the returned HICON below.
+    let ok = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    if ok == 0 || info.hIcon.is_invalid() {
+        return None;
+    }
+    let img = hicon_to_rgba(info.hIcon);
+    unsafe {
+        let _ = DestroyIcon(info.hIcon);
+    }
+    img
+}
+
+/// Resolve a game's icon from its saved `icon_exe` path on disk, or fall back to a currently
+/// running matching process (returning any newly discovered `.exe` path so it can be remembered).
+pub fn resolve_game_icon(icon_exe: &str, exes: &[String]) -> (Option<String>, Option<RgbaImage>) {
+    if let Some(img) = icon_from_exe(icon_exe) {
+        return (None, Some(img));
+    }
+    let pids: Vec<u32> = matching_procs(exes).into_iter().map(|p| p.0).collect();
+    if pids.is_empty() {
+        return (None, None);
+    }
+    let discovered = pids.iter().find_map(|&pid| process_exe_path(pid));
+    let img = discovered
+        .as_deref()
+        .and_then(icon_from_exe)
+        .or_else(|| largest_window(pids).and_then(|(hwnd, _, _)| capture_icon(hwnd)));
+    (discovered, img)
+}
+
 /// Enumerate open desktop application windows with thumbnails and icons (like Discord's picker).
 pub fn list_open_windows() -> Vec<OpenWindow> {
     let procs = process_names();
@@ -632,10 +706,12 @@ pub fn list_open_windows() -> Vec<OpenWindow> {
             } else {
                 capture_window_image(w.hwnd, w.width, w.height, THUMB_MAX_W, THUMB_MAX_H)
             };
-            let icon = capture_icon(w.hwnd);
+            let exe_path = process_exe_path(w.pid).unwrap_or_default();
+            let icon = capture_icon(w.hwnd).or_else(|| icon_from_exe(&exe_path));
             OpenWindow {
                 title: w.title,
                 exe: w.exe,
+                exe_path,
                 width: w.width,
                 height: w.height,
                 minimized: w.minimized,

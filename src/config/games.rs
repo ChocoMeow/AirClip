@@ -15,6 +15,8 @@ pub struct Game {
     pub id: String,
     pub name: String,
     pub exe: Vec<String>,
+    #[serde(default)]
+    pub icon_exe: String,
     #[serde(default = "enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -167,6 +169,9 @@ pub fn render(games: &[Game]) -> String {
             toml_string(g.name.trim()),
             g.enabled
         ));
+        if !g.icon_exe.trim().is_empty() {
+            out.push_str(&format!("icon_exe = {}\n", toml_string(g.icon_exe.trim())));
+        }
         let m = &g.match_record;
         if *m != MatchRule::default() {
             out.push_str(&format!(
@@ -259,6 +264,7 @@ mod tests {
             id: "lol".into(),
             name: "League of Legends".into(),
             exe: vec!["League of Legends.exe".into()],
+            icon_exe: r"C:\Riot Games\League of Legends\Game\League of Legends.exe".into(),
             enabled: true,
             match_record: MatchRule {
                 enabled: true,
@@ -291,6 +297,7 @@ mod tests {
             id: "val".into(),
             name: "VALORANT".into(),
             exe: vec!["VALORANT-Win64-Shipping.exe".into()],
+            icon_exe: String::new(),
             enabled: true,
             match_record: MatchRule {
                 enabled: true,

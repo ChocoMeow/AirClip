@@ -47,6 +47,7 @@ fn suggests_clean_unique_ids_and_names_from_windows() {
         id: "game".into(),
         name: "G".into(),
         exe: vec!["g.exe".into()],
+        icon_exe: String::new(),
         enabled: true,
         match_record: MatchRule::default(),
     });

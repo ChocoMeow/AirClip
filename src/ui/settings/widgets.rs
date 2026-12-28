@@ -3,7 +3,7 @@
 use super::form::{game_initial, game_label};
 use crate::config::games::Game;
 use crate::config::settings as config;
-use cpui::{Align, Container, CursorIcon, IconName, Response, Side, Ui};
+use cpui::{Align, Bitmap, Container, CursorIcon, IconName, Response, Side, Ui};
 use std::fmt::Display;
 
 #[derive(Clone, Copy)]
@@ -155,7 +155,13 @@ pub(super) fn right_tooltip(ui: &mut Ui<'_>, resp: &Response, text: impl Display
         .align(Align::Center);
 }
 
-pub(super) fn expanded_game_row(ui: &mut Ui<'_>, game: &Game, selected: bool, hovered: bool) {
+pub(super) fn expanded_game_row(
+    ui: &mut Ui<'_>,
+    game: &Game,
+    icon: Option<&Bitmap>,
+    selected: bool,
+    hovered: bool,
+) {
     let t = ui.theme();
     let bg = if selected {
         t.muted
@@ -180,6 +186,10 @@ pub(super) fn expanded_game_row(ui: &mut Ui<'_>, game: &Game, selected: bool, ho
         .children(|ui| {
             ui.icon(IconName::GripVertical).size(14).text_color(grip);
             ui.text(game_label(game)).truncate();
+            if let Some(bmp) = icon {
+                ui.spacer();
+                ui.image(bmp).size(18, 18);
+            }
         });
 }
 
@@ -265,22 +275,37 @@ fn compact_game_box<'u, 'a>(
     }
 }
 
-fn draw_game_initial(ui: &mut Ui<'_>, game: &Game, selected: bool) {
-    let t = ui.theme();
-    let fg = if selected {
-        t.foreground
+fn draw_game_badge(ui: &mut Ui<'_>, game: &Game, icon: Option<&Bitmap>, selected: bool) {
+    if let Some(bmp) = icon {
+        ui.image(bmp).size(22, 22);
     } else {
-        t.muted_foreground
-    };
-    ui.text(game_initial(game)).font_bold().text_color(fg);
+        let t = ui.theme();
+        let fg = if selected {
+            t.foreground
+        } else {
+            t.muted_foreground
+        };
+        ui.text(game_initial(game)).font_bold().text_color(fg);
+    }
 }
 
-pub(super) fn draw_compact_game_box(ui: &mut Ui<'_>, game: &Game, selected: bool, hovered: bool) {
+pub(super) fn draw_compact_game_box(
+    ui: &mut Ui<'_>,
+    game: &Game,
+    icon: Option<&Bitmap>,
+    selected: bool,
+    hovered: bool,
+) {
     compact_game_box(ui, game, selected, hovered)
-        .children(|ui| draw_game_initial(ui, game, selected));
+        .children(|ui| draw_game_badge(ui, game, icon, selected));
 }
 
-pub(super) fn compact_game_tile(ui: &mut Ui<'_>, game: &Game, selected: bool) -> bool {
+pub(super) fn compact_game_tile(
+    ui: &mut Ui<'_>,
+    game: &Game,
+    icon: Option<&Bitmap>,
+    selected: bool,
+) -> bool {
     let t = ui.theme();
     let hover_bg = if selected {
         t.muted
@@ -290,6 +315,6 @@ pub(super) fn compact_game_tile(ui: &mut Ui<'_>, game: &Game, selected: bool) ->
     let (_, resp) = compact_game_box(ui, game, selected, false)
         .hover(|s| s.bg(hover_bg))
         .active(|s| s.bg(t.muted))
-        .children_with_response(|ui| draw_game_initial(ui, game, selected));
+        .children_with_response(|ui| draw_game_badge(ui, game, icon, selected));
     finish_tile(ui, &resp, game_label(game))
 }

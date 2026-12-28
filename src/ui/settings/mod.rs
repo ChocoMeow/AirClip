@@ -14,6 +14,7 @@ mod widgets;
 use crate::config::games::{self, Game};
 use crate::config::settings::{self as config, ExtraAudioSource, Settings};
 use crate::detect::match_detect::MatchRule;
+use crate::detect::windows as detect;
 use crate::media::audio::{self, AudioDevice};
 use crate::platform::util::log;
 use crate::ui::tray;
@@ -23,6 +24,7 @@ use cpui::{
 use form::{game_title, split_words, suggest_game_id, GameForm};
 use picker::{PickTarget, WindowPicker};
 use roi_picker::RoiPicker;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
@@ -91,6 +93,7 @@ struct Editor {
     form: GameForm,
     picker: WindowPicker,
     roi_picker: RoiPicker,
+    game_icons: HashMap<String, Bitmap>,
     status: String,
     error: String,
     font_ok: bool,
@@ -167,7 +170,28 @@ fn window_options() -> Options {
 }
 
 impl Editor {
-    fn new(draft: Draft, font_ok: bool) -> Self {
+    pub(super) fn game_icon_key(game: &Game) -> String {
+        let raw = if !game.icon_exe.trim().is_empty() {
+            game.icon_exe.as_str()
+        } else {
+            game.exe.first().map_or("", String::as_str)
+        };
+        raw.trim().to_ascii_lowercase()
+    }
+
+    fn new(mut draft: Draft, font_ok: bool) -> Self {
+        let mut game_icons = HashMap::new();
+        for game in &mut draft.games {
+            let (discovered, img) = detect::resolve_game_icon(&game.icon_exe, &game.exe);
+            if game.icon_exe.trim().is_empty() {
+                if let Some(path) = discovered {
+                    game.icon_exe = path;
+                }
+            }
+            if let Some(bmp) = img.and_then(|i| Bitmap::from_rgba(i.width, i.height, i.rgba)) {
+                game_icons.insert(Self::game_icon_key(game), bmp);
+            }
+        }
         let clips_edit = config::clips_dir_setting(&draft.settings.clips_dir, &draft.base);
         let extra_audio_exes = draft
             .settings
@@ -190,6 +214,7 @@ impl Editor {
             form,
             picker: WindowPicker::default(),
             roi_picker: RoiPicker::default(),
+            game_icons,
             status: String::new(),
             error: String::new(),
             font_ok,
@@ -336,6 +361,7 @@ impl Editor {
             id,
             name: "新遊戲".into(),
             exe: vec!["game.exe".into()],
+            icon_exe: String::new(),
             enabled: true,
             match_record: MatchRule::starter(),
         });

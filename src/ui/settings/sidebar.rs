@@ -141,8 +141,9 @@ impl Editor {
             if locked {
                 let mut pick = (self.page == Page::Games).then_some(self.selected);
                 for (i, game) in self.draft.games.iter().enumerate() {
+                    let icon = self.game_icons.get(&Self::game_icon_key(game));
                     if compact {
-                        if compact_game_tile(ui, game, pick == Some(i)) {
+                        if compact_game_tile(ui, game, icon, pick == Some(i)) {
                             pick = Some(i);
                         }
                     } else {
@@ -158,6 +159,7 @@ impl Editor {
             let selected_id = (self.page == Page::Games)
                 .then(|| self.draft.games.get(self.selected).map(|g| g.id.clone()))
                 .flatten();
+            let game_icons = &self.game_icons;
             let mut clicked = None;
             let moved = ui
                 .reorderable(&mut self.draft.games, |game| game.id.clone())
@@ -165,11 +167,12 @@ impl Editor {
                 .gap(if compact { 4 } else { 2 })
                 .show(|ui, game, item| {
                     let on = selected_id.as_deref() == Some(game.id.as_str());
+                    let icon = game_icons.get(&Self::game_icon_key(game));
                     if compact {
-                        draw_compact_game_box(ui, game, on, item.hovered());
+                        draw_compact_game_box(ui, game, icon, on, item.hovered());
                         right_tooltip(ui, item, game_label(game));
                     } else {
-                        expanded_game_row(ui, game, on, item.hovered());
+                        expanded_game_row(ui, game, icon, on, item.hovered());
                     }
                     if item.hovered() {
                         ui.set_cursor(CursorIcon::Pointer);
