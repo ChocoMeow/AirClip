@@ -79,11 +79,11 @@ pub(super) fn split_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn fmt_roi(r: Roi) -> String {
+pub(super) fn fmt_roi(r: Roi) -> String {
     format!("{}, {}, {}, {}", r.x0, r.y0, r.x1, r.y1)
 }
 
-fn fmt_rois(rois: &[Roi]) -> String {
+pub(super) fn fmt_rois(rois: &[Roi]) -> String {
     rois.iter()
         .copied()
         .map(fmt_roi)

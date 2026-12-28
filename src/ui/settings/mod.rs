@@ -5,6 +5,7 @@
 mod form;
 mod pages;
 mod picker;
+mod roi_picker;
 mod sidebar;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ use cpui::{
 };
 use form::{game_title, split_words, suggest_game_id, GameForm};
 use picker::{PickTarget, WindowPicker};
+use roi_picker::RoiPicker;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
@@ -32,6 +34,8 @@ const UNSAVED: &str = "unsaved";
 const DELETE_GAME: &str = "delete_game";
 const CLIPS_FOLDER: &str = "clips";
 const WINDOW_PICKER: &str = "window_picker";
+const ROI_PICKER: &str = "roi_picker";
+const ROI_IMAGE: &str = "roi_image";
 const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 const SETTINGS_PAGES: [(Page, &str, IconName); 4] = [
@@ -86,6 +90,7 @@ struct Editor {
     selected: usize,
     form: GameForm,
     picker: WindowPicker,
+    roi_picker: RoiPicker,
     status: String,
     error: String,
     font_ok: bool,
@@ -184,6 +189,7 @@ impl Editor {
             selected: 0,
             form,
             picker: WindowPicker::default(),
+            roi_picker: RoiPicker::default(),
             status: String::new(),
             error: String::new(),
             font_ok,
@@ -411,6 +417,7 @@ impl Editor {
             ui.hide_window();
         }
         self.draw_window_picker(ui);
+        self.draw_roi_picker(ui);
         let target_name = self
             .draft
             .games

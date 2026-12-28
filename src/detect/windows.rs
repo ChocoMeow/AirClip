@@ -137,11 +137,9 @@ fn process_ids(games: &[Game]) -> Vec<(usize, Vec<u32>)> {
     found
 }
 
-/// Root process matching any name in `exes` (parent is not in the matched set), so
-/// process-loopback includes child/helper processes that play audio (e.g. Electron/Chromium apps).
-pub fn root_pid_for_exes(exes: &[String]) -> Option<u32> {
+fn matching_procs(exes: &[String]) -> Vec<(u32, u32)> {
     if exes.iter().all(|e| e.trim().is_empty()) {
-        return None;
+        return Vec::new();
     }
     let mut procs = Vec::new();
     each_process(|exe, pid, parent| {
@@ -152,6 +150,25 @@ pub fn root_pid_for_exes(exes: &[String]) -> Option<u32> {
             procs.push((pid, parent));
         }
     });
+    procs
+}
+
+fn largest_window(pids: Vec<u32>) -> Option<(HWND, i32, i32)> {
+    if pids.is_empty() {
+        return None;
+    }
+    let mut s = Search { pids, best: None };
+    // SAFETY: s outlives the synchronous EnumWindows call.
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut s as *mut Search as isize));
+    }
+    s.best.map(|(_, hwnd, w, h)| (hwnd, w, h))
+}
+
+/// Root process matching any name in `exes` (parent is not in the matched set), so
+/// process-loopback includes child/helper processes that play audio (e.g. Electron/Chromium apps).
+pub fn root_pid_for_exes(exes: &[String]) -> Option<u32> {
+    let procs = matching_procs(exes);
     let pids: Vec<u32> = procs.iter().map(|p| p.0).collect();
     procs
         .iter()
@@ -160,20 +177,19 @@ pub fn root_pid_for_exes(exes: &[String]) -> Option<u32> {
         .map(|p| p.0)
 }
 
+/// Capture a preview snapshot (up to 1280×720) of the largest visible window matching `exes`.
+pub fn capture_exe_snapshot(exes: &[String]) -> Option<RgbaImage> {
+    let pids = matching_procs(exes).into_iter().map(|p| p.0).collect();
+    let (hwnd, width, height) = largest_window(pids)?;
+    capture_window_image(hwnd, width, height, 1280, 720)
+}
+
 /// First enabled game (in games.toml order) that is running and has a usable window.
 pub fn find(games: &[Game]) -> Option<Found> {
     let mut by_game = process_ids(games);
     by_game.sort_by_key(|g| g.0);
     for (game, pids) in by_game {
-        let mut s = Search {
-            pids: pids.clone(),
-            best: None,
-        };
-        // SAFETY: s outlives the synchronous EnumWindows call.
-        unsafe {
-            let _ = EnumWindows(Some(visit), LPARAM(&mut s as *mut Search as isize));
-        }
-        if let Some((_, hwnd, width, height)) = s.best {
+        if let Some((hwnd, width, height)) = largest_window(pids) {
             let mut pid = 0;
             // SAFETY: plain query.
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
@@ -435,7 +451,13 @@ fn bgra_to_opaque_rgba(bgra: &[u8]) -> Option<Vec<u8>> {
     has_signal.then_some(rgba)
 }
 
-fn capture_thumbnail(hwnd: HWND, src_w: i32, src_h: i32) -> Option<RgbaImage> {
+fn capture_window_image(
+    hwnd: HWND,
+    src_w: i32,
+    src_h: i32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<RgbaImage> {
     if src_w <= 0 || src_h <= 0 {
         return None;
     }
@@ -450,7 +472,7 @@ fn capture_thumbnail(hwnd: HWND, src_w: i32, src_h: i32) -> Option<RgbaImage> {
     if !captured {
         return None;
     }
-    let (tw, th) = fit_size(sw, sh, THUMB_MAX_W, THUMB_MAX_H);
+    let (tw, th) = fit_size(sw, sh, max_w, max_h);
     let dst = DibSurface::new(tw, th)?;
     // SAFETY: both memory DCs and bitmaps are valid for the duration of StretchBlt.
     unsafe {
@@ -608,7 +630,7 @@ pub fn list_open_windows() -> Vec<OpenWindow> {
             let thumbnail = if w.minimized {
                 None
             } else {
-                capture_thumbnail(w.hwnd, w.width, w.height)
+                capture_window_image(w.hwnd, w.width, w.height, THUMB_MAX_W, THUMB_MAX_H)
             };
             let icon = capture_icon(w.hwnd);
             OpenWindow {

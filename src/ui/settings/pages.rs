@@ -2,6 +2,7 @@
 
 use super::form::game_title;
 use super::picker::PickTarget;
+use super::roi_picker::RoiField;
 use super::widgets::{audio_source_field, compact_select, page_title, switch_field, text_field};
 use super::{Editor, CLIPS_FOLDER, DELETE_GAME};
 use crate::config::games;
@@ -358,74 +359,106 @@ impl Editor {
                     .text_sm();
                 } else {
                     ui.text(
-                        "區域格式為 x0, y0, x1, y1（0~1 畫面比例，1080p/1440p/4K 皆通用）；多組區域用分號「;」分隔，留空則掃描全畫面。",
+                        "可點擊各欄位的「框選區域」，在遊戲截圖或執行中畫面直接拖曳框選；也可手動輸入 x0, y0, x1, y1（0~1 比例），留空則掃描全畫面。",
                     )
                     .muted()
                     .text_sm();
+                    let mut open_roi: Option<RoiField> = None;
                     let f = &mut self.form;
-                    for (label, desc, value) in [
+                    for (label, desc, value, roi_field) in [
                         (
                             "血條區域（選填）",
                             "偵測暗底上的白/紅橫向血條（例如 0.05, 0.90, 0.18, 0.95）。留空則改用下方開局關鍵字。",
                             &mut f.health_roi,
+                            Some(RoiField::Health),
                         ),
                         (
                             "輔助 HUD 區域（選填）",
                             "例如右下角武器/技能列（0.80, 0.88, 0.95, 0.95），與血條同時出現才算進入對局。",
                             &mut f.hud_roi,
+                            Some(RoiField::Hud),
                         ),
                         (
                             "開局關鍵字（選填）",
                             "逗號分隔。未設血條/HUD 區域時必填（例如 BUY PHASE, ROUND 1, 購買階段）。",
                             &mut f.start_words,
+                            None,
                         ),
                         (
                             "開局辨識區域（選填）",
                             "多組以分號分隔；留空則掃描全畫面。",
                             &mut f.start_rois,
+                            Some(RoiField::Start),
                         ),
                         (
                             "大廳關鍵字",
                             "出現時不開錄；對局中回到大廳則自動存檔（例如 play, 遊玩, 商店）。",
                             &mut f.lobby_words,
+                            None,
                         ),
                         (
                             "大廳辨識區域（選填）",
                             "例如頂部選單列 0.20, 0.00, 0.80, 0.12；留空則掃描全畫面。",
                             &mut f.lobby_rois,
+                            Some(RoiField::Lobby),
                         ),
                         (
                             "排除模式關鍵字（選填）",
                             "例如訓練場、靶場（firing range, practice, 訓練場），誤開錄時會自動捨棄暫存檔。",
                             &mut f.ignore_words,
+                            None,
                         ),
                         (
                             "排除辨識區域（選填）",
                             "多組以分號分隔；留空則掃描全畫面。",
                             &mut f.ignore_rois,
+                            Some(RoiField::Ignore),
                         ),
                         (
                             "觀戰關鍵字（選填）",
                             "陣亡進入觀戰時繼續錄到結算畫面（例如 spectating, 觀戰中）。",
                             &mut f.spectate_words,
+                            None,
                         ),
                         (
                             "觀戰辨識區域（選填）",
                             "多組以分號分隔；留空則掃描全畫面。",
                             &mut f.spectate_rois,
+                            Some(RoiField::Spectate),
                         ),
                         (
                             "結算關鍵字",
                             "出現時結束對局並存檔（例如 victory, defeat, champion, 勝利, 敗北）。",
                             &mut f.end_words,
+                            None,
                         ),
                         (
                             "結算辨識區域（選填）",
                             "多組以分號分隔；留空則掃描全畫面。",
                             &mut f.end_rois,
+                            Some(RoiField::End),
                         ),
                     ] {
-                        text_field(ui, label, desc, value);
+                        if let Some(field) = roi_field {
+                            ui.field(label).description(desc).children(|ui| {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.text_input(value).w_fill();
+                                    if ui
+                                        .button("框選區域")
+                                        .outline()
+                                        .icon(IconName::Crop)
+                                        .clicked()
+                                    {
+                                        open_roi = Some(field);
+                                    }
+                                });
+                            });
+                        } else {
+                            text_field(ui, label, desc, value);
+                        }
+                    }
+                    if let Some(field) = open_roi {
+                        self.open_roi_picker(ui, field);
                     }
                 }
             });
