@@ -3,12 +3,12 @@
 //! so Windows's small ~20-30 ms process-loopback buffer never overflows, while batching AAC encoding
 //! every ~42 ms at below-normal priority (never real-time MMCSS, so it cannot preempt the game or mouse).
 
-use crate::aac::Aac;
-use crate::encoder::Shared;
-use crate::gpu::Sendable;
-use crate::mixer::{self, Queue, BLOCK};
-use crate::stats::Stats;
-use crate::util::{log, qpc_now};
+use super::aac::Aac;
+use super::encoder::{self, MatchPkt, Shared};
+use super::gpu::Sendable;
+use super::mixer::{self, Queue, BLOCK};
+use crate::platform::stats::Stats;
+use crate::platform::util::{log, qpc_now};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
@@ -29,7 +29,7 @@ const LAG: i64 = 2400;
 /// Encode AAC in 2-block (~42.7 ms) batches so software AAC runs ~23 times/s while WASAPI drains every 10 ms.
 const ENCODE_BATCH: i64 = BLOCK as i64 * 2;
 
-pub use crate::config::AudioCfg;
+pub use crate::config::settings::AudioCfg;
 
 pub struct AudioArgs {
     pub cfg: AudioCfg,
@@ -243,8 +243,8 @@ fn open_game(pid: Option<u32>, vol: f32) -> Result<Source> {
 }
 
 fn open_discord(vol: f32) -> Result<Source> {
-    let pid =
-        crate::detect::discord_pid().ok_or_else(|| Error::new(E_FAIL, "Discord is not running"))?;
+    let pid = crate::detect::windows::discord_pid()
+        .ok_or_else(|| Error::new(E_FAIL, "Discord is not running"))?;
     let s = process_client(pid).and_then(|c| Source::open(c, true, "discord", vol))?;
     log(format!(
         "audio: Discord sound via process loopback (pid {pid})"
@@ -374,7 +374,7 @@ pub fn run(a: AudioArgs) -> Result<()> {
             aac.encode(&pcm, pts, |p| {
                 a.stats.a_packets.fetch_add(1, Relaxed);
                 a.stats.a_bytes.fetch_add(p.data.len() as u64, Relaxed);
-                crate::encoder::offer_match(&a.shared, crate::encoder::MatchPkt::Audio(p.clone()));
+                encoder::offer_match(&a.shared, MatchPkt::Audio(p.clone()));
                 if let Ok(mut r) = a.shared.audio.lock() {
                     r.push(p);
                 }

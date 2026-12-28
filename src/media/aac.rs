@@ -1,6 +1,6 @@
 //! AAC-LC encoding through the Media Foundation AAC encoder (software MFT, about 1% of one core for stereo).
 
-use crate::ring::Packet;
+use super::ring::Packet;
 use windows::core::Result;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};

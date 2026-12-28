@@ -2,11 +2,12 @@
 //! surface before immediate `ReleaseFrame`, paced strictly at the recording fps without locking
 //! DWM on cursor moves.
 
-use crate::convert::{Converter, Sampler};
-use crate::encoder::Job;
-use crate::gpu::{self, Gpu, Slots};
-use crate::match_detect::SampleFrame;
-use crate::stats::Stats;
+use super::convert::{Converter, Sampler};
+use super::encoder::Job;
+use super::gpu::{self, Gpu, Slots};
+use crate::detect::match_detect::SampleFrame;
+use crate::platform::stats::Stats;
+use crate::platform::util;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -241,9 +242,9 @@ impl Dup {
                     .CopySubresourceRegion(&dst, 0, 0, 0, 0, &src, 0, Some(&boxed));
             }
             Ok(if info.LastPresentTime > 0 {
-                crate::util::qpc_ticks_to_100ns(info.LastPresentTime)
+                util::qpc_ticks_to_100ns(info.LastPresentTime)
             } else {
-                crate::util::qpc_now()
+                util::qpc_now()
             })
         })();
         drop(resource);
@@ -273,7 +274,7 @@ impl Sink {
             let (sw, sh) = sample_size(w, h);
             Sampler::new(&a.gpu, w, h, sw, sh)
                 .inspect_err(|e| {
-                    crate::util::log(format!(
+                    util::log(format!(
                         "match sample: GPU downscale unavailable (0x{:08X}), match detection paused",
                         e.code().0
                     ));
@@ -312,7 +313,7 @@ impl Sink {
                     if let Err(e) = sampler.kick(tex) {
                         if !self.sample_kick_failed {
                             self.sample_kick_failed = true;
-                            crate::util::log(format!(
+                            util::log(format!(
                                 "match sample: GPU kick failed (0x{:08X} {})",
                                 e.code().0,
                                 e.message()
@@ -375,10 +376,10 @@ fn note_frame(a: &CaptureArgs, last_ts: &mut i64, ts: i64) {
     a.stats.frames_seen.fetch_add(1, Relaxed);
     a.stats
         .last_frame_ms
-        .store((crate::util::qpc_now() / 10_000) as u64, Relaxed);
+        .store((util::qpc_now() / 10_000) as u64, Relaxed);
     a.stats
         .video_lag_us
-        .store((crate::util::qpc_now() - ts) / 10, Relaxed);
+        .store((util::qpc_now() - ts) / 10, Relaxed);
     if *last_ts != 0 {
         a.stats.interval.add((ts - *last_ts) as f64 / 10_000.0);
     }
@@ -408,14 +409,12 @@ pub fn run(a: CaptureArgs) -> Result<End> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut dup = Dup::open(&a)?;
-    crate::util::log(format!(
+    util::log(format!(
         "capture: DXGI desktop duplication at {} fps",
         a.fps
     ));
     if a.hwnd.is_some() {
-        crate::util::log(
-            "capture: cropped to the game window; paused while another window is in front",
-        );
+        util::log("capture: cropped to the game window; paused while another window is in front");
     }
     let mut sink = Sink::new(&a, dup.crop.w, dup.crop.h)?;
     let dur = 10_000_000i64 / a.fps.max(1) as i64;
@@ -431,7 +430,7 @@ pub fn run(a: CaptureArgs) -> Result<End> {
     while !a.shutdown.load(Relaxed) {
         a.stats
             .loop_beat_ms
-            .store((crate::util::qpc_now() / 10_000) as u64, Relaxed);
+            .store((util::qpc_now() / 10_000) as u64, Relaxed);
         if last_win_check.elapsed() >= Duration::from_millis(250) {
             last_win_check = Instant::now();
             if let Some(h) = a.hwnd {
@@ -467,7 +466,7 @@ pub fn run(a: CaptureArgs) -> Result<End> {
             }
         }
         sink.poll_sample(&a);
-        let now = crate::util::qpc_now();
+        let now = util::qpc_now();
         // Wake within 1.5 ms of the target slot without burning an extra 1 ms sleep/context switch.
         if next_due != 0 && now + 15_000 < next_due {
             let ms = ((next_due - now) / 10_000).clamp(1, 50) as u64;
@@ -499,7 +498,7 @@ pub fn run(a: CaptureArgs) -> Result<End> {
                 note_frame(&a, &mut last_ts, ts);
                 sink.push(&a, &dup.copy, ts)?;
                 last_push_ts = ts;
-                let after = crate::util::qpc_now();
+                let after = util::qpc_now();
                 next_due = if next_due == 0 || after > next_due + dur {
                     after + dur
                 } else {
@@ -516,7 +515,7 @@ pub fn run(a: CaptureArgs) -> Result<End> {
                     && a.hwnd.is_none_or(window_foreground)
                 {
                     last_reopen_at = Instant::now();
-                    crate::util::log(
+                    util::log(
                         "capture: no frames for 4 s while foreground, reopening desktop duplication",
                     );
                     drop(dup);
@@ -526,7 +525,7 @@ pub fn run(a: CaptureArgs) -> Result<End> {
                 }
             }
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                crate::util::log("capture: desktop duplication lost, reopening");
+                util::log("capture: desktop duplication lost, reopening");
                 drop(dup);
                 dup = Dup::open(&a)?;
                 sink.resize(&a, dup.crop.w, dup.crop.h)?;

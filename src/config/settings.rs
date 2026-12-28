@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_TEXT: &str = include_str!("../config.toml");
+pub const DEFAULT_TEXT: &str = include_str!("../../config.toml");
 
 pub const HEIGHT_RANGE: RangeInclusive<u32> = 240..=2160;
 pub const FPS_RANGE: RangeInclusive<u32> = 10..=120;

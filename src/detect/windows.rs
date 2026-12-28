@@ -2,7 +2,7 @@
 //! Settings picker. Uses process snapshots, window enumeration, and PrintWindow/GDI only;
 //! no handle to any game process is ever opened.
 
-use crate::games::Game;
+use crate::config::games::Game;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::core::BOOL;

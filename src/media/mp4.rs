@@ -1,7 +1,7 @@
 //! Writes already-encoded packets into an MP4 without re-encoding (pass-through sink writer).
 //! `write` dumps a finished snapshot; `Stream` writes a match as packets arrive.
 
-use crate::ring::Packet;
+use super::ring::Packet;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use windows::core::{Error, Result, HSTRING};

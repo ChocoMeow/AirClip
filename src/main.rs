@@ -3,30 +3,18 @@
 //! Never opens a handle to the game process.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod aac;
 mod app;
-mod audio;
-mod capture;
 mod config;
-mod convert;
 mod detect;
-mod encoder;
-mod games;
-mod gpu;
-mod match_detect;
-mod mixer;
-mod mp4;
-mod ring;
-mod session;
-mod settings_ui;
-mod stats;
-mod tray;
-mod util;
+mod media;
+mod platform;
+mod ui;
 
 use app::{App, RunOpts};
-use config::Settings;
+use config::settings::{self, Settings};
+use platform::util::{self, drain_console, exe_dir, flush_log, log};
 use std::path::PathBuf;
-use util::{drain_console, exe_dir, flush_log, log};
+use ui::{settings as settings_ui, tray};
 use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION};
@@ -211,12 +199,12 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     let base = exe_dir();
     let config_path = base.join("config.toml");
-    let (mut settings, warns) = config::load(&config_path, &base);
-    cli.apply(&mut settings);
+    let (mut cfg, warns) = settings::load(&config_path, &base);
+    cli.apply(&mut cfg);
     for w in &warns {
         log(w);
     }
-    if let Some(problem) = config::check(&settings) {
+    if let Some(problem) = settings::check(&cfg) {
         log(format!("invalid settings: {problem}"));
         message(&format!("Invalid settings: {problem}"));
         return Ok(());
@@ -230,7 +218,7 @@ fn run(cli: Cli) -> Result<()> {
     // SAFETY: process-wide initialisation, done once before anything else.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        if settings.below_normal {
+        if cfg.below_normal {
             let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         }
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
@@ -255,7 +243,7 @@ fn run(cli: Cli) -> Result<()> {
             unsafe {
                 CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
             }
-            let result = tray::run(move |hwnd| App::new(hwnd, settings, opts));
+            let result = tray::run(move |hwnd| App::new(hwnd, cfg, opts));
             settings_ui::quit();
             result
         }) {

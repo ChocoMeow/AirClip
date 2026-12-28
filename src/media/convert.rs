@@ -1,7 +1,7 @@
 //! GPU BGRA -> NV12 plus downscale in one video-processor blit. Nothing touches the CPU.
 //! Apex detection uses a second blit that shrinks BGRA on the GPU before a small CPU readback.
 
-use crate::gpu::{self, Gpu};
+use super::gpu::{self, Gpu};
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use windows::core::{Interface, Result};
@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn sampler_downscales_bgra_on_gpu() {
         // GitHub-hosted Windows runners have no D3D11 video device, so this check only runs on a real GPU.
-        let Ok(gpu) = crate::gpu::for_window(None, 0) else {
+        let Ok(gpu) = super::gpu::for_window(None, 0) else {
             eprintln!("skipping GPU sampler test: no D3D11 video device");
             return;
         };
@@ -325,19 +325,19 @@ mod tests {
         }
         let (w, h, bgra) = got.expect("GPU sample");
         assert_eq!((w, h, bgra.len()), (1280, 720, 1280 * 720 * 4));
-        let sample = crate::match_detect::SampleFrame {
+        let sample = crate::detect::match_detect::SampleFrame {
             width: w,
             height: h,
             bgra,
         };
-        let roi = crate::match_detect::Roi {
+        let roi = crate::detect::match_detect::Roi {
             x0: 0.05,
             y0: 0.90,
             x1: 0.18,
             y1: 0.95,
         };
         assert!(
-            crate::match_detect::health_bar_present(&sample, roi),
+            crate::detect::match_detect::health_bar_present(&sample, roi),
             "GPU-downscaled white health bar must pass health_bar_present"
         );
     }

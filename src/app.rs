@@ -1,14 +1,14 @@
 //! Application logic that does not depend on the window: when to record, hotkeys, pause, reload.
 //! The tray window (tray.rs) calls into this on the tray thread.
 
-use crate::capture::End;
-use crate::config::{self, Settings};
-use crate::detect;
-use crate::games::{self, Game};
-use crate::session::{FullMatch, Notify, Session, Target};
-use crate::settings_ui::{self, Draft};
-use crate::tray;
-use crate::util::{exe_dir, flush_log, foreground_title, log};
+use crate::config::games::{self, Game};
+use crate::config::settings::{self as config, Settings};
+use crate::detect::windows as detect;
+use crate::media::capture::End;
+use crate::media::session::{FullMatch, Notify, Session, Target};
+use crate::platform::util::{exe_dir, flush_log, foreground_title, log};
+use crate::ui::settings::{self as settings_ui, Draft};
+use crate::ui::tray;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

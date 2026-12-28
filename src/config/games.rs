@@ -1,13 +1,13 @@
 //! games.toml: the list of games and their optional full-match detection rules.
 //! Lives next to the exe; a default is written if missing.
 
-use crate::config::toml_string;
-use crate::match_detect::{MatchMode, MatchRule, Roi};
+use super::settings::toml_string;
+use crate::detect::match_detect::{MatchMode, MatchRule, Roi};
 use serde::Deserialize;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
-pub const DEFAULT: &str = include_str!("../games.toml");
+pub const DEFAULT: &str = include_str!("../../games.toml");
 pub const MAX_MINUTES_RANGE: RangeInclusive<u32> = 5..=180;
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]

@@ -1,9 +1,9 @@
 //! Hardware H.264 encoding through the vendor's asynchronous Media Foundation transform.
 //! One thread, event driven: it sleeps until either the MFT or the capture thread wakes it.
 
-use crate::gpu::{Gpu, Sendable, Slots};
-use crate::ring::{AudioRing, Packet, Ring};
-use crate::stats::Stats;
+use super::gpu::{Gpu, Sendable, Slots};
+use super::ring::{AudioRing, Packet, Ring};
+use crate::platform::stats::Stats;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

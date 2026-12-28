@@ -2,7 +2,7 @@
 //! A hidden top-level window receives the tray, hotkey and timer messages on the tray thread.
 
 use crate::app::{self, App, Flow, State};
-use crate::util::log;
+use crate::platform::util::log;
 use std::cell::RefCell;
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};

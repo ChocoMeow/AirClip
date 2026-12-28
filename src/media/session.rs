@@ -1,15 +1,17 @@
 //! One recording session = one game window: capture thread + encoder thread + ring buffer.
 //! Created when a game appears, stopped (and everything released) when it goes away.
 
-use crate::audio::{self, AudioArgs};
-use crate::capture::{self, End};
-use crate::encoder::{self, MatchPkt, Params, Shared, Wake};
-use crate::gpu::{self, Slots};
-use crate::match_detect::{Action, Detector, MatchMode, MatchRule, SampleFrame};
-use crate::mp4::{self, Stream};
-use crate::ring::Ring;
-use crate::stats::Stats;
-use crate::util::{clip_path, clip_path_named, cpu_time, free_bytes, log, memory_mb};
+use super::audio::{self, AudioArgs};
+use super::capture::{self, End};
+use super::encoder::{self, MatchPkt, Params, Shared, Wake};
+use super::gpu::{self, Slots};
+use super::mp4::{self, Stream};
+use super::ring::{AudioRing, Ring};
+use crate::detect::match_detect::{Action, Detector, MatchMode, MatchRule, Probe, SampleFrame};
+use crate::platform::stats::Stats;
+use crate::platform::util::{
+    clip_path, clip_path_named, cpu_time, free_bytes, log, memory_mb, qpc_now,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
@@ -21,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
 const POOL: usize = 3; // frames in flight between capture and encoder
 
-pub use crate::config::Config;
+pub use crate::config::settings::Config;
 
 /// Called from the writer thread when a clip is finished (path) or failed (reason).
 pub type Notify = Arc<dyn Fn(std::result::Result<std::path::PathBuf, String>) + Send + Sync>;
@@ -63,7 +65,7 @@ pub struct Session {
 }
 
 fn qpc_ms() -> u64 {
-    (crate::util::qpc_now() / 10_000) as u64
+    (qpc_now() / 10_000) as u64
 }
 
 /// Explain why Windows is not delivering frames, so a frozen buffer is never a mystery.
@@ -153,7 +155,7 @@ impl Session {
             ring: Mutex::new(Ring::new(cfg.buffer_secs)),
             media_type: Mutex::new(None),
             encoder_name: Mutex::new(String::new()),
-            audio: Mutex::new(crate::ring::AudioRing::new(cfg.buffer_secs)),
+            audio: Mutex::new(AudioRing::new(cfg.buffer_secs)),
             audio_type: Mutex::new(None),
             match_out: Mutex::new(None),
         });
@@ -630,7 +632,7 @@ fn watch_screen_match(a: WatchArgs) {
     let keep = Arc::new(AtomicBool::new(true));
     let mut last_space_check = Instant::now();
     let mut was_recording = false;
-    let mut last_logged: Option<(crate::match_detect::Probe, &'static str)> = None;
+    let mut last_logged: Option<(Probe, &'static str)> = None;
 
     while !shutdown.load(Relaxed) {
         let frame = match samples.recv_timeout(Duration::from_millis(500)) {
